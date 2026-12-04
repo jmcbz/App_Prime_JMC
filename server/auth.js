@@ -4,6 +4,7 @@
  */
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { randomUUID, createHash } from 'node:crypto';
 import {getJwtSecret,mfaVersion,currentSessionActor} from './session-policy.js';
 import { getUserById, getMfaByUserId } from './database/index.js';
 
@@ -38,7 +39,7 @@ export function issueSessionToken(user, mfa) {
   const version = mfaVersion(mfa);
   if (!version) throw new Error('MFA confirmé requis pour créer une session');
   return jwt.sign(
-    { sub: user.id, email: user.email, role: user.role, purpose: 'session', mfaVersion: version },
+    { sub: user.id, email: user.email, role: user.role, purpose: 'session', mfaVersion: version, jti: randomUUID(), vaultSessionVersion: Number(user.vault_session_version ?? 0) },
     getJwtSecret(),
     { expiresIn: SESSION_EXPIRES }
   );
@@ -57,7 +58,7 @@ export function clearSessionCookie(res) {
   res.clearCookie(COOKIE_NAME);
 }
 
-function readToken(req) {
+export function readToken(req) {
   const fromCookie = req.cookies?.[COOKIE_NAME];
   if (fromCookie) return fromCookie;
   const auth = req.headers.authorization;
@@ -89,6 +90,7 @@ export async function requireAuth(req, res, next) {
     return res.status(401).json({ error: 'Session invalide' });
   }
   req.auth = current;
+  req.vaultSessionHash = createHash('sha256').update(token).digest('hex');
   next();
 }
 

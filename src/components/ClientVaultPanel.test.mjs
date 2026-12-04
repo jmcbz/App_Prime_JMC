@@ -1,0 +1,28 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React,{act} from 'react';
+import {createRoot} from 'react-dom/client';
+import {Simulate} from 'react-dom/test-utils';
+import {JSDOM} from 'jsdom';
+import {build} from 'esbuild';
+import {symlink} from 'node:fs/promises';
+await symlink('/work/node_modules','/tmp/node_modules').catch(()=>{});
+const listeners=new Set();globalThis.__vaultAuth={user:{id:1,role:'admin'},verified:true,loading:false,verificationEpoch:0,onVerificationStart:fn=>{listeners.add(fn);return()=>listeners.delete(fn);}};
+const file='/tmp/vault-ui-test.mjs';
+await build({entryPoints:[new URL('./ClientVaultPanel.tsx',import.meta.url).pathname],outfile:file,bundle:true,format:'esm',platform:'node',packages:'external',jsx:'automatic',plugins:[{name:'auth',setup(p){p.onResolve({filter:/context\/AuthContext$/},()=>({path:'auth',namespace:'fixture'}));p.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const useAuth=()=>globalThis.__vaultAuth;',loader:'js'}));}}]});
+const Panel=(await import(file)).default;
+test('coffre React: masqué, MFA explicite, effacement synchrone et réponse tardive refusée',async()=>{
+ const dom=new JSDOM('<div id="root"></div>',{url:'https://fixture.invalid'});Object.assign(globalThis,{window:dom.window,document:dom.window.document,IS_REACT_ACT_ENVIRONMENT:true});
+ let revealResolve;const bundle={label:'canari-label',url:'https://canari.invalid',username:'canari-user',password:'canari-password',notes:'canari-notes'};
+ globalThis.fetch=async(path,options)=>{let value;if(path.endsWith('/step-up'))value={grant:'g'.repeat(43),expiresAt:Date.now()+300000};else if(path.endsWith('/reveal'))return new Promise(r=>{revealResolve=()=>r({ok:true,json:async()=>({bundle,version:1,expiresAt:Date.now()+300000})});});else value={available:true,editable:true,entries:[{id:'11111111-1111-4111-8111-111111111111',version:1,created_at:'2026-12-04'}]};return {ok:true,json:async()=>value};};
+ const root=createRoot(document.getElementById('root'));const tick=()=>act(async()=>{await new Promise(r=>setTimeout(r,0));});
+ await act(async()=>root.render(React.createElement(Panel,{onboardingId:1,onGuardChange:()=>{}})));await tick();
+ assert.equal(document.body.textContent.includes(bundle.password),false);
+ const input=document.querySelector('input[aria-label="Code MFA du coffre"]');await act(async()=>Simulate.change(input,{target:{value:'123456'}}));
+ const button=text=>[...document.querySelectorAll('button')].find(b=>b.textContent===text);
+ await act(async()=>button('Déverrouiller cinq minutes').click());await tick();
+ await act(async()=>button('Afficher l’accès').click());await tick();
+ assert.ok(revealResolve);await act(async()=>{for(const fn of listeners)fn();});
+ await act(async()=>revealResolve());await tick();assert.equal(document.body.textContent.includes(bundle.password),false);assert.equal(window.localStorage.length,0);assert.equal(window.sessionStorage.length,0);
+ await act(async()=>root.unmount());dom.window.close();
+});

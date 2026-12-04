@@ -72,7 +72,8 @@ export async function initDb() {
       const legacyColumns = sqlite.transaction(() => {
         checkSqliteMetierIdentity(sqlite);
         createSchemaSqlite(sqlite);
-        sqlite.exec(skills.skillsSchema(false));
+        if(!sqlite.prepare('PRAGMA table_info(users)').all().some(c=>c.name==='vault_session_version'))sqlite.exec('ALTER TABLE users ADD COLUMN vault_session_version INTEGER NOT NULL DEFAULT 0 CHECK(vault_session_version>=0)');
+      sqlite.exec(skills.skillsSchema(false));
         for(const [i,name] of skills.INITIAL_SKILLS.entries()) sqlite.prepare('INSERT INTO prime_competences(id,name) VALUES (?,?) ON CONFLICT(id) DO NOTHING').run(`ti-${i+1}`,name);
         migrateSqliteRubriqueEcheance(sqlite);
         const legacyColumns = migrateSqliteMetier(sqlite);
@@ -188,6 +189,7 @@ async function createSchemaPg(pool) {
       is_active BOOLEAN NOT NULL DEFAULT true,
       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS vault_session_version INTEGER NOT NULL DEFAULT 0 CHECK(vault_session_version>=0);
     CREATE TABLE IF NOT EXISTS user_mfa (
       user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       secret_encrypted TEXT NOT NULL,
@@ -267,6 +269,7 @@ function normalizeUser(row) {
     role: row.role,
     is_active: row.is_active === true || row.is_active === 1,
     created_at: row.created_at,
+    vault_session_version: Number(row.vault_session_version ?? 0),
   };
 }
 
@@ -299,6 +302,16 @@ export async function getUserById(id) {
     return normalizeUser(r.rows[0]);
   }
   return normalizeUser(driver.sqlite.prepare('SELECT * FROM users WHERE id = ?').get(id));
+}
+
+// Private non-secret counter; logout invalidates vault sessions even with feature OFF and vault down.
+export async function revokeAllVaultSessionsForDisabledActivation(){
+  if(driver.kind==='pg')await driver.pool.query('UPDATE users SET vault_session_version=vault_session_version+1');
+  else driver.sqlite.prepare('UPDATE users SET vault_session_version=vault_session_version+1').run();
+}
+export async function revokeVaultUserSessions(id) {
+  if(driver.kind==='pg')await driver.pool.query('UPDATE users SET vault_session_version=vault_session_version+1 WHERE id=$1',[id]);
+  else driver.sqlite.prepare('UPDATE users SET vault_session_version=vault_session_version+1 WHERE id=?').run(id);
 }
 
 export async function listUsers() {

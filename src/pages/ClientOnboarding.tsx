@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useBlocker } from 'react-router-dom';
 import DossierDeepLink from '../components/DossierDeepLink';
+import ClientVaultPanel from '../components/ClientVaultPanel';
 import {recordToolOpen} from '../services/controlTowerService';
 import { Page, PageHeader } from '../layout/Page';
 import { Card } from '../components/ui';
@@ -80,6 +81,7 @@ function ClientOnboardingForUser({userId}: {userId: number}) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [vaultGuard, setVaultGuard] = useState({busy:false,dirty:false});
   const [error, setError] = useState('');
   const [listError, setListError] = useState('');
   const [dirty, setDirty] = useState(!!recovery.pending);
@@ -116,23 +118,23 @@ function ClientOnboardingForUser({userId}: {userId: number}) {
   }), [auth.onVerificationStart]);
   const invalidateReconciliation = () => { reconciliationEpoch.current++; setReconciliation(null); };
   const uncertainCreate = !!pendingCreate;
-  const busy = saving || detailLoading || exporting;
+  const busy = saving || detailLoading || exporting || vaultGuard.busy;
   const completed = Boolean(selected.id && persistedStatus === 'Fait');
   const readOnly = completed || Boolean(selected.archived) || mode === 'archives';
 
-  const blocker = useBlocker(dirty || busy);
+  const blocker = useBlocker(dirty || busy || vaultGuard.dirty);
   useEffect(() => { if (blocker.state === 'blocked') { if (busy) blocker.reset(); else if (window.confirm('Des modifications non sauvegardées seront perdues. Quitter?')) blocker.proceed(); else blocker.reset(); } }, [blocker, busy]);
-  useEffect(() => { const guard = (event: BeforeUnloadEvent) => { if (dirty || busy) { event.preventDefault(); event.returnValue = ''; } }; window.addEventListener('beforeunload',guard); return () => window.removeEventListener('beforeunload',guard); }, [dirty, busy]);
+  useEffect(() => { const guard = (event: BeforeUnloadEvent) => { if (dirty || busy || vaultGuard.dirty) { event.preventDefault(); event.returnValue = ''; } }; window.addEventListener('beforeunload',guard); return () => window.removeEventListener('beforeunload',guard); }, [dirty, busy, vaultGuard.dirty]);
   useEffect(() => {
     const guard = (event: Event) => {
       // AuthProvider gives the explicit irreversible-recovery warning for a
       // pending POST, even if this page was unmounted by ordinary navigation.
-      if (busyRef.current || detailPendingRef.current || busy || (dirty && !uncertainCreate && !window.confirm('Des modifications non sauvegardées seront perdues. Quitter?'))) event.preventDefault();
+      if (busyRef.current || detailPendingRef.current || busy || ((dirty || vaultGuard.dirty) && !uncertainCreate && !window.confirm('Des modifications non sauvegardées seront perdues. Quitter?'))) event.preventDefault();
     };
     window.addEventListener('client-onboarding:before-logout', guard);
     return () => window.removeEventListener('client-onboarding:before-logout', guard);
-  }, [dirty, busy, uncertainCreate]);
-  const confirmDiscard = () => !dirty || window.confirm('Des modifications non sauvegardées seront perdues. Continuer?');
+  }, [dirty, busy, uncertainCreate, vaultGuard.dirty]);
+  const confirmDiscard = () => (!dirty && !vaultGuard.dirty) || window.confirm('Des modifications non sauvegardées seront perdues. Continuer?');
   const reset = () => { detailRequest.current++; detailPendingRef.current = false; historyRequest.current++; setHistory([]); setNextBefore(null); setHistoryLoading(false); setHistoryError(''); setSelected(empty()); setPersistedStatus(null); setItems(createTemplateItems()); setSection('informations-generales'); setDirty(false); setError(''); };
   const loadList = useCallback(async () => {
     const requestId = ++latestRequest.current;
@@ -326,7 +328,7 @@ function ClientOnboardingForUser({userId}: {userId: number}) {
     {uncertainCreate && (confirmedCreate ? <div className="mb-4 text-sm text-amber-300">Création confirmée (clé {pendingCreate.requestKey}) : le brouillon reste conservé. <button className="underline disabled:opacity-50" disabled={busy} onClick={() => clearConfirmedPending(pendingCreate)}>Nettoyer le brouillon confirmé</button></div> : <div className="mb-4 text-sm text-amber-300">Création à vérifier (clé {pendingCreate.requestKey}) : le brouillon original est conservé dans cette session jusqu’à la déconnexion. Se déconnecter détruit la récupération, même si le serveur a créé le dossier. <button className="underline disabled:opacity-50" disabled={busy} onClick={() => void verifyCreation()}>Vérifier la création</button>{reconciliation?.found === false && <> · Aucun dossier trouvé pour cette clé. <button className="underline disabled:opacity-50" disabled={busy} onClick={() => void retryCreation()}>Confirmer l’absence et réessayer</button></>}{reconciliation?.found === true && <div className="mt-2">Dossier retrouvé, même s’il a été renommé ou archivé. <button className="block underline disabled:opacity-50" disabled={busy} onClick={() => void open(reconciliation.id, true)}>Ouvrir le dossier trouvé #{reconciliation.id}{reconciliation.archived ? ' — archivé' : ''}</button></div>}</div>)}
     {listError && <div role="alert" className="mb-4 rounded-xl border border-red-400/40 bg-red-500/10 p-3 text-sm text-red-300">{listError} <button onClick={() => void loadList()} className="underline">Réessayer la liste</button></div>}
     <div className="mb-4 flex flex-wrap gap-2">
-      {(['registre','fonctionnement'] as const).map(t => <button key={t} onClick={() => { if (t !== tab) invalidateReconciliation(); setTab(t); }} className={`rounded-lg px-4 py-2 text-sm ${tab===t?'bg-bz-blue text-white':'bg-white/10 text-slate-300'}`}>{t==='registre'?'Registre':'Fonctionnement'}</button>)}
+      {(['registre','fonctionnement'] as const).map(t => <button key={t} disabled={vaultGuard.busy} onClick={() => { if (t !== tab) invalidateReconciliation(); setTab(t); }} className={`rounded-lg px-4 py-2 text-sm ${tab===t?'bg-bz-blue text-white':'bg-white/10 text-slate-300'}`}>{t==='registre'?'Registre':'Fonctionnement'}</button>)}
     </div>
     {tab==='fonctionnement' ? <div className="grid gap-4 md:grid-cols-3">{[['1. Cadrer le client','Choisir un client et un technicien, puis documenter le contexte.'],['2. Avancer la checklist','Choisir une section et renseigner ses questions sur une même page. Noter preuves, actions et échéances.'],['3. Conserver la trace','Sauvegarder, exporter en Excel ou PDF, archiver et consulter l’historique.']].map(([title,text]) => <Card key={title}><h2 className="font-bold text-white">{title}</h2><p className="mt-2 text-sm text-slate-300">{text}</p></Card>)}</div> : <div className="grid gap-4 xl:grid-cols-[300px_minmax(0,1fr)]">
       <Card className="self-start">
@@ -344,6 +346,8 @@ function ClientOnboardingForUser({userId}: {userId: number}) {
           {selected.id && <p className="mb-3 text-xs text-slate-400">Client du dossier fixe après sauvegarde. Créer un nouveau dossier pour un autre client.</p>}
           {detailLoading ? <p className="text-slate-300">Chargement du dossier…</p> : <fieldset disabled={readOnly||busy||uncertainCreate} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><label className="text-xs text-slate-300">Client<select disabled={Boolean(selected.id)} value={selected.client_id} onChange={e=>edit('client_id',e.target.value?Number(e.target.value):'')} className={field}><option value="">Choisir…</option>{options.clients.map(c=><option key={c.id} value={c.id}>{c.nom}</option>)}</select></label><label className="text-xs text-slate-300">Technicien Prime<select value={selected.technicien_id||''} onChange={e=>edit('technicien_id',e.target.value?Number(e.target.value):'')} className={field}><option value="">Choisir…</option>{options.techniciens.map(t=><option key={t.id} value={t.id}>{t.prenom} {t.nom} ({t.email})</option>)}</select></label><label className="text-xs text-slate-300">Statut<select value={selected.statut} onChange={e=>edit('statut',e.target.value as Onboarding['statut'])} className={field}>{onboardingStatuses.map(s=><option key={s}>{s}</option>)}</select></label><label className="text-xs text-slate-300">Priorité<select value={selected.priorite} onChange={e=>edit('priorite',e.target.value as Onboarding['priorite'])} className={field}>{onboardingPriorities.map(s=><option key={s}>{s}</option>)}</select></label>{metadata.map(([key,label])=><label key={key} className="text-xs text-slate-300">{label}<input value={selected[key]||''} onChange={e=>edit(key,e.target.value)} className={field}/></label>)}</fieldset>}
         </Card>
+        <p className="text-xs text-amber-300">Les réponses et notes ordinaires sont partagées et exportables. N’y saisissez aucun mot de passe; utilisez le coffre administrateur.</p>
+        <ClientVaultPanel key={selected.id ?? 'nouveau'} onboardingId={selected.id} onGuardChange={setVaultGuard}/>
         <div className="grid gap-4 lg:grid-cols-[240px_minmax(0,1fr)]"><Card className="self-start"><h2 className="mb-2 font-bold text-white">Sections · {done}/{items.length} faits</h2><nav className="max-h-[55vh] space-y-1 overflow-auto">{sections.map(s=>{const subset=items.filter(i=>i.section_key===s.key);return <button key={s.key} type="button" aria-current={section===s.key?'step':undefined} disabled={busy} onClick={()=>setSection(s.key)} className={`w-full rounded-lg p-2 text-left text-xs disabled:opacity-50 ${section===s.key?'bg-bz-blue/30 text-white':'text-slate-300 hover:bg-white/5'}`}>{s.title}<span className="block text-titan-cyan">{subset.filter(i=>i.checked).length}/{subset.length}</span></button>;})}</nav></Card>
           <Card className="min-w-0"><h2 className="font-bold text-white">{sections.find(s=>s.key===section)?.title || 'Aucune section'}</h2>
             <p className="mt-1 text-xs text-slate-400">{activeItems.filter(i=>i.checked).length}/{activeItems.length} vérifications faites dans cette section · {done}/{items.length} au total</p>

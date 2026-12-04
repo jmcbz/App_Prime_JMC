@@ -14,11 +14,15 @@ import * as workstation from './database/workstation-procedures.js';
 import * as skills from './database/skills.js';
 import * as auth from './auth.js';
 import * as mfa from './mfa-service.js';
+import { createVaultGateway } from './vault/routes.js';
 import { loadActiveServoClients } from './servo-clients.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 4100;
 const app = express();
+const vaultGateway = createVaultGateway();
+// Dedicated parser precedes the public 2 MiB parser: never parse/log secret bodies there.
+app.use('/api/vault-prime', cookieParser(), vaultGateway.router);
 
 // A populated 11-section checklist can exceed Express's 100kb default.
 app.use(express.json({limit:'2mb'}));
@@ -136,7 +140,9 @@ app.post('/api/auth/mfa/login/verify', async (req, res) => {
   }
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', async (req, res) => {
+  try { await vaultGateway.logout(req); }
+  catch { return res.status(503).json({ error: 'Déconnexion coffre impossible; réessayez.' }); }
   auth.clearSessionCookie(res);
   res.json({ success: true });
 });
@@ -506,6 +512,7 @@ async function seedFirstAdmin() {
 
 async function start() {
   await db.initDb();
+  await vaultGateway.initializeLifecycle();
   await seedFirstAdmin();
   await db.seedMetier();
   await db.initializeLoadClock();
