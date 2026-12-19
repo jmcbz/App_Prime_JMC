@@ -12,6 +12,7 @@ import QRCode from 'qrcode';
 import * as db from './database/index.js';
 import * as workstation from './database/workstation-procedures.js';
 import * as skills from './database/skills.js';
+import * as governanceRaci from './database/governance-raci.js';
 import * as auth from './auth.js';
 import * as mfa from './mfa-service.js';
 import { createVaultGateway } from './vault/routes.js';
@@ -261,6 +262,19 @@ app.post('/api/tool-activity',auth.requireAuth,async(req,res)=>{
 app.get('/api/control-tower', auth.requireAuth, async (req,res)=>{
  try {res.json(await db.controlTower(req.auth));}catch(e){handleError(res,e,'Synthèse indisponible');}
 });
+
+function governanceRoute(fn) {
+  return async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try { res.json(await fn(await db.initDb(), req.auth, req.body)); }
+    catch (error) {
+      if ([400, 401, 403, 409].includes(error.statusCode)) return res.status(error.statusCode).json({ error: error.message });
+      handleError(res, error, 'Matrice RACI indisponible');
+    }
+  };
+}
+app.get('/api/governance-raci', auth.requireAuth, governanceRoute(governanceRaci.readMatrix));
+app.put('/api/governance-raci', auth.requireAuth, auth.requireAdmin, governanceRoute(governanceRaci.saveMatrix));
 
 // Primes
 function skillsRoute(fn){return async(req,res)=>{

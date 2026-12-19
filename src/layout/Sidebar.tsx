@@ -1,6 +1,6 @@
 import { NavLink } from 'react-router-dom';
 import { useEffect, useState } from 'react';
-import { LayoutDashboard, Users, Building2, BookOpen, ListChecks, ShieldCheck, LogOut, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { LayoutDashboard, Users, Building2, BookOpen, ListChecks, Table2, ShieldCheck, LogOut, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import LogoTitan from '../components/LogoTitan';
 
@@ -10,6 +10,7 @@ const NAV = [
   { to: '/clients', label: 'Clients', icon: Building2 },
   { to: '/procedures', label: 'Trousse d’outils', icon: BookOpen },
   { to: '/suivis', label: 'Suivis', icon: ListChecks },
+  { to: '/gouvernance', label: 'Gouvernance', icon: Table2 },
 ];
 
 export default function Sidebar({ mobileOpen = false, onClose, onEscape, collapsed = false, onToggle }: {

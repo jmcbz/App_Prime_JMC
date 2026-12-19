@@ -10,6 +10,7 @@ import Procedures from './pages/Procedures';
 import WorkstationProcedures from './pages/WorkstationProcedures';
 import ClientOnboarding from './pages/ClientOnboarding';
 import Suivis from './pages/Suivis';
+import GovernanceRaci from './pages/GovernanceRaci';
 import Administration from './pages/Administration';
 import { useAuth } from './context/AuthContext';
 import type { ReactNode } from 'react';
@@ -82,6 +83,7 @@ export default function App() {
         <Route path="/procedures/installation-postes" element={<WorkstationProcedures />} />
         <Route path="/procedures/prise-en-charge" element={<ClientOnboarding />} />
         <Route path="/suivis" element={<Suivis />} />
+        <Route path="/gouvernance" element={<GovernanceRaci />} />
         <Route
           path="/administration"
           element={user.role === 'admin' ? <Administration /> : <Navigate to="/" replace />}

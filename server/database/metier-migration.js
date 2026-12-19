@@ -15,6 +15,7 @@ const CORE = {
 };
 const LEGACY_REQUIRED = { primes: 'nom', clients: 'nom', suivis: 'titre' };
 const BOARD_COLUMNS = {
+  prime_governance_raci: ['id', 'revision', 'rows_json'],
   prime_competence_aliases: ['id','competence_id'],
   prime_competences: ['id','name','archived','version'],
   prime_evaluations: ['id','prime_id','competence_id','level','version','updated_at','updated_by'],
@@ -31,61 +32,14 @@ const BOARD_COLUMNS = {
 };
 const ONBOARDING_TEXT = ['titre','statut','priorite','urgence_ti','site_principal','contact_principal','periode_couverte','prepare_pour','avancement_global','risques_critiques','actions_ouvertes','decisions_requises','prochaine_rencontre','created_by_email','updated_by_email'];
 const ITEM_TEXT = ['section_key','section_title','priorite','statut','element','notes','action','responsable'];
-const RACI = 'prime_governance_raci';
-const OWNED_TABLES = new Set(['users', 'user_mfa', 'prime_user_links', RACI, ...Object.keys(BOARD_COLUMNS), ...Object.keys(TABLES)]);
-
-// Rollback compatibility only: recognize the exact RACI migration, if present.
-// Do not create it, seed it or read its contents on this release.
-const RACI_ERROR = `Schéma étranger à App Prime: ${RACI} incompatible`;
-async function checkPgRaciCompatibility(connection) {
-  const { rows: [table] } = await connection.query(`
-    SELECT relkind = 'r' AND relpersistence = 'p' AND NOT relispartition
-           AND NOT relrowsecurity AND NOT relforcerowsecurity
-           AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhrelid = c.oid OR inhparent = c.oid)
-           AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger WHERE tgrelid = c.oid)
-           AND NOT EXISTS (SELECT FROM pg_catalog.pg_rewrite WHERE ev_class = c.oid) AS ordinary,
-           ARRAY(SELECT attname || ':' || pg_catalog.format_type(atttypid, atttypmod)
-                        FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-                        WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
-                          AND attnotnull AND NOT atthasdef AND attidentity = '' AND attgenerated = ''
-                          AND attcollation = typcollation ORDER BY attnum) AS required_columns,
-           (SELECT count(*)::int FROM pg_catalog.pg_attribute WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped) AS column_count,
-           ARRAY(SELECT pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint
-                        WHERE conrelid = c.oid AND (contype <> 'n' OR NOT convalidated)) AS constraints,
-           ARRAY(SELECT indisprimary AND indisvalid AND indisready FROM pg_catalog.pg_index WHERE indrelid = c.oid) AS indexes
-      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = current_schema() AND relname = $1`, [RACI]);
-  if (!table) return;
-  const expectedChecks = [
-    'CHECK ((id = 1))',
-    'CHECK (((revision >= 1) AND (revision <= 2147483647)))',
-    'CHECK ((octet_length(rows_json) <= 131072))',
-    'PRIMARY KEY (id)',
-  ];
-  if (!table.ordinary || table.column_count !== 3 ||
-      table.required_columns.join(',') !== 'id:integer,revision:integer,rows_json:text' ||
-      table.constraints.sort().join('\n') !== expectedChecks.sort().join('\n') ||
-      table.indexes.length !== 1 || table.indexes[0] !== true) throw new Error(RACI_ERROR);
-}
-
-function checkSqliteRaciCompatibility(sqlite) {
-  const objects = sqlite.prepare('SELECT type, sql FROM sqlite_master WHERE name = ? COLLATE NOCASE OR tbl_name = ? COLLATE NOCASE').all(RACI, RACI);
-  if (!objects.length) return;
-  const expected = `CREATE TABLE ${RACI} (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 2147483647),
-    rows_json TEXT NOT NULL CHECK (length(CAST(rows_json AS BLOB)) <= 131072)
-  )`;
-  const normalize = sql => sql.trim().replace(/\s+/g, ' ');
-  if (objects.length !== 1 || objects[0].type !== 'table' || !objects[0].sql ||
-      normalize(objects[0].sql) !== normalize(expected)) throw new Error(RACI_ERROR);
-}
+const OWNED_TABLES = new Set(['users', 'user_mfa', 'prime_user_links', ...Object.keys(BOARD_COLUMNS), ...Object.keys(TABLES)]);
 const USER_COLUMNS = {
   users: ['id', 'email', 'password_hash', 'prenom', 'nom', 'role', 'is_active', 'created_at'],
   user_mfa: ['user_id', 'secret_encrypted', 'mfa_enabled', 'pending_setup', 'enabled_at', 'created_at', 'updated_at'],
   prime_user_links: ['user_id', 'prime_id'],
 };
 const PG_TYPES = {
+  prime_governance_raci: { id: 'int4', revision: 'int4', rows_json: 'text' },
   prime_competence_aliases: {id:'text',competence_id:'text'},
   prime_competences: {id:'text',name:'text',archived:'int4',version:'int4'},
   prime_evaluations: {id:'text',prime_id:'int4',competence_id:'text',level:'int4',version:'int4',updated_at:'text',updated_by:'int4'},
@@ -135,6 +89,7 @@ const PG_FOREIGN_KEYS = [
   ['tableau_rubriques', 'tableau_id', 'tableaux_suivi', 'id', 'CASCADE'],
 ];
 const SQLITE_TYPES = {
+  prime_governance_raci: { id: 'INTEGER', revision: 'INTEGER', rows_json: 'TEXT' },
   prime_competence_aliases: {id:'TEXT',competence_id:'TEXT'},
   prime_competences: {id:'TEXT',name:'TEXT',archived:'INTEGER',version:'INTEGER'},
   prime_evaluations: {id:'TEXT',prime_id:'INTEGER',competence_id:'TEXT',level:'INTEGER',version:'INTEGER',updated_at:'TEXT',updated_by:'INTEGER'},
@@ -201,7 +156,6 @@ export async function checkPgMetierIdentity(pool) {
   if ([...names].some(name => !OWNED_TABLES.has(name))) {
     throw new Error('Schéma étranger à App Prime: tables non autorisées');
   }
-  await checkPgRaciCompatibility(pool);
   if (!names.size && process.env.APP_PRIME_ALLOW_NEW_DATABASE !== '1') {
     throw new Error('Base App Prime non reconnue: provisionnement explicite requis pour une base vide');
   }
@@ -262,7 +216,6 @@ export async function checkPgMetierIdentity(pool) {
        WHERE tc.table_schema = current_schema() AND tc.constraint_type IN ('PRIMARY KEY','FOREIGN KEY','UNIQUE')`,
     );
     for (const table of names) {
-      if (table === RACI) continue; // Checked above against its complete optional signature.
       if (table === 'tableau_rubriques') {
         const groups = new Map();
         for (const row of keys.rows.filter(row => row.table_name === table && row.constraint_type === 'PRIMARY KEY')) {
@@ -426,7 +379,6 @@ export function checkSqliteMetierIdentity(sqlite) {
   if ([...names].some(name => !OWNED_TABLES.has(name))) {
     throw new Error('Schéma étranger à App Prime: tables non autorisées');
   }
-  checkSqliteRaciCompatibility(sqlite);
   if (!names.size && process.env.SQLITE_PATH && process.env.APP_PRIME_ALLOW_NEW_DATABASE !== '1') {
     throw new Error('Base App Prime non reconnue: provisionnement explicite requis pour un chemin SQLite personnalisé vide');
   }
@@ -460,7 +412,6 @@ export function checkSqliteMetierIdentity(sqlite) {
   }
   for (const table of Object.keys(TABLES)) inspect(table, sqliteColumns(sqlite, table), 'sqlite');
   for (const table of names) {
-    if (table === RACI) continue; // Checked above against its complete optional signature.
     const rows = sqlite.prepare(`PRAGMA table_info(${table})`).all();
     const columns = new Map(rows.map(row => [row.name, row]));
     if (BOARD_COLUMNS[table] && BOARD_COLUMNS[table].some(column => !columns.has(column))) {

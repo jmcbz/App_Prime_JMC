@@ -5,6 +5,7 @@
  */
 import * as toolActivity from './tool-activity.js';
 import * as skills from './skills.js';
+import * as governanceRaci from './governance-raci.js';
 import { beginLoadPg, beginLoadSqlite, loadLock, reconcilePg, reconcileSqlite, readTower, startLoadClock } from './monthly-load.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -72,6 +73,7 @@ export async function initDb() {
       const legacyColumns = sqlite.transaction(() => {
         checkSqliteMetierIdentity(sqlite);
         createSchemaSqlite(sqlite);
+        governanceRaci.createSchemaSqlite(sqlite);
         if(!sqlite.prepare('PRAGMA table_info(users)').all().some(c=>c.name==='vault_session_version'))sqlite.exec('ALTER TABLE users ADD COLUMN vault_session_version INTEGER NOT NULL DEFAULT 0 CHECK(vault_session_version>=0)');
       sqlite.exec(skills.skillsSchema(false));
         for(const [i,name] of skills.INITIAL_SKILLS.entries()) sqlite.prepare('INSERT INTO prime_competences(id,name) VALUES (?,?) ON CONFLICT(id) DO NOTHING').run(`ti-${i+1}`,name);
@@ -255,6 +257,7 @@ async function createSchemaPg(pool) {
       PRIMARY KEY (tableau_id, key)
     );
   `);
+  await governanceRaci.createSchemaPg(pool);
 }
 
 /** Normalise un enregistrement usager (booléens cohérents entre SQLite/PG). */
