@@ -14,11 +14,25 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from typing import Any
 
 from playwright.sync_api import expect, sync_playwright
 
-ME, LOGIN, MFA, LOGOUT = ('/api/auth/' + suffix for suffix in
-                          ('me', 'login', 'mfa/login/verify', 'logout'))
+ME, LOGIN, MFA, LOGOUT, SETUP = ('/api/auth/' + suffix for suffix in
+                                 ('me', 'login', 'mfa/login/verify', 'logout', 'mfa/setup/confirm'))
+REVEAL = '[data-testid="sign-in-reveal"]'
+OBSERVE_REVEAL = f'''window.revealCount = 0;
+    window.revealTimes = [];
+    new MutationObserver(records => {{
+      for (const record of records) {{
+        for (const node of record.addedNodes) if (node.nodeType === 1 && node.matches({REVEAL!r})) {{
+          window.revealCount++;
+          window.revealTimes.push(performance.now());
+        }}
+        for (const node of record.removedNodes)
+          if (node.nodeType === 1 && node.matches({REVEAL!r})) window.revealTimes.push(performance.now());
+      }}
+    }}).observe(document, {{subtree: true, childList: true}});'''
 INPUT = {'email': 'autofill@example.invalid', 'password': 'browser-fixture-only'}
 CHALLENGE = {'mfaRequired': True, 'mfaToken': 'fixture-challenge'}
 CODE = '123456'
@@ -47,7 +61,7 @@ class Fixture:
         request = route.request
         if request.url.startswith(self.origin + '/'):
             path = request.url[len(self.origin):]
-            if (request.method, path) in {('GET', ME), ('POST', LOGIN), ('POST', MFA), ('POST', LOGOUT)}:
+            if (request.method, path) in {('GET', ME), ('POST', LOGIN), ('POST', MFA), ('POST', LOGOUT), ('POST', SETUP)}:
                 self.requests[path].append(route)
                 return
             if request.method == 'GET' and not path.startswith('/api/'):
@@ -221,6 +235,102 @@ def stale_success(fixture, kind, boundary):
         fixture.shell(B)
 
 
+def wing_success(fixture, kind, dismissal='natural'):
+    page = fixture.page
+    reveal = page.locator(REVEAL)
+    fixture.initial()
+    expect(reveal).to_have_count(0)
+    fixture.fill_credentials()
+    fixture.respond(fixture.submit(LOGIN, INPUT), status=401, json={'error': 'Fixture: incorrect password'})
+    expect(page.get_by_text('Fixture: incorrect password')).to_be_visible()
+    expect(reveal).to_have_count(0)
+    if kind == 'mfa':
+        fixture.challenge()
+        expect(reveal).to_have_count(0)
+        fixture.preserve('visibilitychange')
+        fixture.respond(fixture.submit_code(), status=401, json={'error': 'Fixture: incorrect code'})
+        expect(page.get_by_text('Fixture: incorrect code')).to_be_visible()
+        expect(reveal).to_have_count(0)
+        fixture.otp.fill(CODE)
+        post = fixture.submit_code()
+    elif kind == 'setup':
+        fixture.respond(fixture.submit(LOGIN, INPUT), json={'mfaSetupRequired': True, 'setupToken': 'setup-fixture', 'otpauthUrl': '', 'qrDataUrl': ''})
+        expect(fixture.otp).to_be_visible()
+        expect(reveal).to_have_count(0)
+        fixture.otp.fill(CODE)
+        post = fixture.submit(SETUP, {'setupToken': 'setup-fixture', 'code': CODE})
+    else:
+        post = fixture.submit(LOGIN, INPUT)
+    expect(reveal).to_have_count(0)
+    fixture.respond(post, json={'success': True, 'user': A})
+
+    mobile = page.viewport_size['width'] < 768
+    reduced = page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")
+    if not mobile:
+        fixture.shell(A)
+    else:
+        expect(page.get_by_role('button', name='Ouvrir le menu')).to_be_visible()
+    if reduced:
+        expect(reveal).to_have_count(0)
+        assert page.evaluate('window.revealCount') == 0
+        return
+    assert reveal.count() == 1, 'Accepted interactive sign-in did not mount a reveal'
+    expect(reveal).to_be_visible()
+    expect(reveal).to_have_attribute('aria-hidden', 'true')
+    assert reveal.evaluate('node => getComputedStyle(node).pointerEvents') == 'none'
+    assert reveal.locator('a, button, input, [tabindex], audio').count() == 0
+    assert reveal.evaluate('''node => {
+        const art = node.querySelector('svg').getBoundingClientRect();
+        const duration = parseFloat(getComputedStyle(node).animationDuration) * 1000;
+        return art.left >= 0 && art.right <= innerWidth && duration >= 800 && duration <= 1000;
+    }'''), 'Animation must fit the viewport and last 0.8–1.0 s'
+    if mobile:
+        page.get_by_role('button', name='Ouvrir le menu').click()
+        fixture.shell(A)
+        assert reveal.count() == 1, 'Menu interaction waited for the reveal to finish'
+    if kind == 'setup':
+        # Concealment wins immediately while the reveal is active; a change of
+        # account must remove the old shell and cannot replay the flourish.
+        previous = fixture.sidebar.element_handle()
+        held = fixture.refresh('focus')
+        expect(fixture.sidebar).to_be_hidden()
+        expect(reveal).to_have_count(0)
+        fixture.respond(held, json={'user': B})
+        fixture.shell(B)
+        assert not previous.evaluate('node => node.isConnected')
+    elif dismissal == 'motion-change':
+        page.emulate_media(reduced_motion='reduce')
+        expect(reveal).to_have_count(0)
+        page.emulate_media(reduced_motion='no-preference')
+    elif dismissal == 'timer':
+        reveal.evaluate("node => { node.style.animation = 'none'; }")
+        expect(reveal).to_have_count(0, timeout=1250)
+        elapsed = page.evaluate('window.revealTimes[1] - window.revealTimes[0]')
+        assert 950 <= elapsed <= 1120, f'Expected fallback cleanup near 1000ms, got {elapsed}ms'
+    else:
+        expect(reveal).to_have_count(0, timeout=1250)
+        elapsed = page.evaluate('window.revealTimes[1] - window.revealTimes[0]')
+        assert 800 <= elapsed <= 1070, f'Expected one short reveal, got {elapsed}ms'
+    assert page.evaluate('window.revealCount') == 1
+    expect(page).to_have_url(fixture.origin + '/')
+    if not mobile:
+        fixture.sidebar.get_by_role('link', name='Trousse d’outils').click()
+        expect(page).to_have_url(fixture.origin + '/procedures')
+        fixture.sidebar.get_by_role('link', name='Tour de contrôle').click()
+        expect(page).to_have_url(fixture.origin + '/')
+        assert page.evaluate('window.revealCount') == 1
+    # Restoring this account with a fresh GET /me cannot create another intro.
+    restored = fixture.request(ME, lambda: page.reload())
+    fixture.respond(restored, json={'user': B if kind == 'setup' else A})
+    expect(reveal).to_have_count(0)
+    assert page.evaluate('window.revealCount') == 0
+
+
+def wing_stale(fixture):
+    stale_success(fixture, 'mfa', 'account')
+    assert fixture.page.evaluate('window.revealCount') == 0
+
+
 class QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -234,14 +344,28 @@ def check_login(origin, selected):
         'protected-shell': protected_shell,
         **{f'stale-{kind}-{boundary}': partial(stale_success, kind=kind, boundary=boundary)
            for kind in ('credentials', 'mfa') for boundary in ('pending', 'anonymous', 'account', 'logout')},
+        'wing-mfa': partial(wing_success, kind='mfa'),
+        'wing-no-mfa-mobile': partial(wing_success, kind='credentials'),
+        'wing-mfa-setup': partial(wing_success, kind='setup'),
+        'wing-reduced-motion': partial(wing_success, kind='credentials'),
+        'wing-motion-change': partial(wing_success, kind='credentials', dismissal='motion-change'),
+        'wing-lifetime-fallback': partial(wing_success, kind='credentials', dismissal='timer'),
+        'wing-stale': wing_stale,
     }
     expect.set_options(timeout=3000)
     failed = []
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get('CHROME_BIN'))
         for name in selected or scenarios:
-            with browser.new_context(service_workers='block') as context:
+            options: dict[str, Any] = {}
+            if name.endswith('-mobile'):
+                options.update(viewport={'width': 360, 'height': 740}, is_mobile=True, has_touch=True)
+            if name == 'wing-reduced-motion':
+                options['reduced_motion'] = 'reduce'
+            with browser.new_context(service_workers='block', **options) as context:
                 try:
+                    if name.startswith('wing-'):
+                        context.add_init_script(OBSERVE_REVEAL)
                     fixture = Fixture(context, origin)
                     scenarios[name](fixture)
                     assert not fixture.unexpected, f'Unexpected requests: {fixture.unexpected!r}'

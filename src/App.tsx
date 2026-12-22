@@ -1,8 +1,9 @@
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { Loader2, Menu } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Sidebar from './layout/Sidebar';
 import Login from './pages/Login';
+import SignInReveal from './components/SignInReveal';
 import Dashboard from './pages/Dashboard';
 import Primes from './pages/Primes';
 import Clients from './pages/Clients';
@@ -48,8 +49,16 @@ function ProtectedShell({ children }: { children: ReactNode }) {
 }
 
 export default function App() {
-  const { user, loading, verified, refresh } = useAuth();
+  const { user, loading, verified, refresh, onVerificationStart } = useAuth();
   const [initialCheckFinished, setInitialCheckFinished] = useState(false);
+  const [showSignInReveal, setShowSignInReveal] = useState(false);
+  const dismissSignInReveal = useCallback(() => setShowSignInReveal(false), []);
+  useEffect(() => onVerificationStart(dismissSignInReveal), [onVerificationStart, dismissSignInReveal]);
+  const revealAcceptedSignIn = () => {
+    if (!document.hidden && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setShowSignInReveal(true);
+    }
+  };
   // Later anonymous checks must not replace Login's inputs or MFA challenge.
   if (!loading && !initialCheckFinished) setInitialCheckFinished(true);
 
@@ -64,7 +73,7 @@ export default function App() {
   if (!user) {
     return (
       <Routes>
-        <Route path="/login" element={<Login />} />
+        <Route path="/login" element={<Login onSignInAccepted={revealAcceptedSignIn} />} />
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
     );
@@ -96,6 +105,7 @@ export default function App() {
       </Routes>
     </ProtectedShell>
     </div>
+    {!concealed && showSignInReveal && <SignInReveal onDismiss={dismissSignInReveal} />}
     </>
   );
 }

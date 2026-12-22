@@ -1,0 +1,68 @@
+.sign-in-reveal {
+  --reveal-duration: 920ms;
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  background: radial-gradient(ellipse 37rem 22rem at center, #050e20ed, #08172d88 56%, transparent 100%);
+  animation: prime-reveal-fade var(--reveal-duration) ease both;
+}
+
+.sign-in-reveal__mark {
+  position: relative;
+  width: min(84vw, 25rem);
+  aspect-ratio: 400 / 152;
+  display: grid;
+  place-items: center;
+}
+
+.sign-in-reveal__mark > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 0 12px #248bff80);
+}
+
+.sign-in-reveal__wing {
+  transform-box: view-box;
+  transform-origin: 50% 58%;
+  animation: prime-reveal-wing var(--reveal-duration) cubic-bezier(.2, .7, .23, 1) both;
+}
+
+.sign-in-reveal__badge {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 24%;
+  aspect-ratio: 1;
+  border: 1px solid #56b8ff9c;
+  border-radius: 50%;
+  background: #071429;
+  box-shadow: 0 0 24px #1788ff57;
+  animation: prime-reveal-badge var(--reveal-duration) cubic-bezier(.2, .7, .23, 1) both;
+}
+
+.sign-in-reveal__badge img { width: 80%; height: auto; }
+
+@keyframes prime-reveal-fade {
+  0%, 100% { opacity: 0; }
+  22%, 55% { opacity: 1; }
+}
+
+@keyframes prime-reveal-wing {
+  0% { transform: scale(.15, .55) rotate(-12deg); opacity: 0; }
+  52%, 100% { transform: scale(1) rotate(0); opacity: 1; }
+}
+
+@keyframes prime-reveal-badge {
+  0% { transform: scale(.8); opacity: 0; }
+  38%, 100% { transform: scale(1); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sign-in-reveal { display: none; }
+  .sign-in-reveal, .sign-in-reveal__wing, .sign-in-reveal__badge { animation: none; }
+}

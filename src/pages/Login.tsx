@@ -7,7 +7,7 @@ import LogoTitan from '../components/LogoTitan';
 
 type Etape = 'credentials' | 'mfa_setup' | 'mfa_verify';
 
-export default function Login() {
+export default function Login({ onSignInAccepted }: { onSignInAccepted: () => void }) {
   const { beginSignIn, loading } = useAuth();
   const navigate = useNavigate();
 
@@ -25,8 +25,10 @@ export default function Login() {
   const secretFromUrl = otpauthUrl.match(/secret=([A-Z2-7]+)/)?.[1] || '';
 
   function terminerConnexion(complete: (u: User) => boolean, user: User) {
-    if (complete(user)) navigate('/');
-    else setErreur('La session a été revérifiée pendant la connexion. Réessayez.');
+    if (complete(user)) {
+      onSignInAccepted();
+      navigate('/');
+    } else setErreur('La session a été revérifiée pendant la connexion. Réessayez.');
   }
 
   async function soumettreCredentials(e: React.FormEvent) {

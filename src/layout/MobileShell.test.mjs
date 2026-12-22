@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 import { unlink } from 'node:fs/promises';
 
 const outfile = new URL('./.mobile-shell-test-bundle.mjs', import.meta.url).pathname;
-globalThis.__mobileShellAuth = { user: { id: 1, prenom: 'Test', nom: 'Prime', email: 'test@example.test', role: 'admin' }, loading: false, verified: true, logout: async () => {} };
+globalThis.__mobileShellAuth = { user: { id: 1, prenom: 'Test', nom: 'Prime', email: 'test@example.test', role: 'admin' }, loading: false, verified: true, logout: async () => {}, onVerificationStart: () => () => {} };
 let App;
 try {
   await build({ entryPoints: [new URL('../App.tsx', import.meta.url).pathname], outfile,
