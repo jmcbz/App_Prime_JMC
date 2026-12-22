@@ -65,13 +65,13 @@ export default function Login() {
           <form onSubmit={soumettreCredentials} className="space-y-4">
             <h1 className="text-sm font-semibold text-slate-300">Connexion</h1>
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-400">Courriel</label>
-              <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)}
+              <label htmlFor="login-email" className="mb-1 block text-xs font-medium text-slate-400">Courriel</label>
+              <input id="login-email" name="email" autoComplete="username" type="email" required value={email} onChange={(e) => setEmail(e.target.value)}
                 className="w-full rounded-xl border border-white/10 bg-bz-dark px-3 py-2.5 text-sm text-white outline-none focus:border-bz-blue" autoFocus />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-400">Mot de passe</label>
-              <input type="password" required value={password} onChange={(e) => setPassword(e.target.value)}
+              <label htmlFor="login-password" className="mb-1 block text-xs font-medium text-slate-400">Mot de passe</label>
+              <input id="login-password" name="password" autoComplete="current-password" type="password" required value={password} onChange={(e) => setPassword(e.target.value)}
                 className="w-full rounded-xl border border-white/10 bg-bz-dark px-3 py-2.5 text-sm text-white outline-none focus:border-bz-blue" />
             </div>
             {erreur && <p className="text-sm text-red-400">{erreur}</p>}
