@@ -43,7 +43,7 @@ function probe(section, setup, extraOptions = options) {
   } finally { rmSync(dir, {recursive:true, force:true}); }
 }
 
-const windowsVersion = (edition, build = 22000) => `function Get-ItemProperty { return [pscustomobject]@{EditionID='${edition}';ProductName='Windows';DisplayVersion='23H2';CurrentBuildNumber='${build}'} }`;
+const windowsVersion = (edition, build = 22000) => `function Get-ItemProperty { return [pscustomobject]@{EditionID='${edition}';InstallationType='Client';ProductName='Windows';DisplayVersion='23H2';CurrentBuildNumber='${build}'} }`;
 const dsregStatus = output => `function dsregcmd { $global:LASTEXITCODE=0; @'
 ${output}
 '@ }`;
@@ -56,12 +56,13 @@ function Get-AppxPackage { return @() }
 function Get-CimInstance { return [pscustomobject]@{Manufacturer='Lenovo'} }
 `;
 
-const updateMocks = (updates, searchBody = 'return [pscustomobject]@{Updates=$script:MockUpdates}') => `
+const updateMocks = (updates, searchBody = 'return [pscustomobject]@{Updates=$script:MockUpdates;ResultCode=2}') => `
 $script:MockUpdates = ${updates}
 function Write-Host { param($Object, $ForegroundColor) }
 function New-Object {
   param($TypeName, $ComObject)
-  $searcher = [pscustomobject]@{}
+  if ($ComObject -eq 'Microsoft.Update.SystemInfo') { return [pscustomobject]@{RebootRequired=$false} }
+  $searcher = [pscustomobject]@{CanAutomaticallyUpgradeService=$true}
   $searcher | Add-Member -MemberType ScriptMethod -Name Search -Value { param($criteria) ${searchBody} }
   $script:MockSearcher = $searcher
   $session = [pscustomobject]@{}
@@ -111,9 +112,10 @@ test('only exact Professional editions on Windows 11 claim Pro OK', () => {
     assert.equal(probe('# --- 1. Système', windowsVersion(edition)).Etat, 'OK', edition);
     assert.equal(probe('# --- 1. Système', windowsVersion(edition, 19045)).Etat, 'ECHEC', `${edition} on Windows 10`);
   }
-  for (const edition of ['Pro', 'ProfessionalEducation', 'ProfessionalWorkstation', 'NotProfessional', 'Enterprise', '']) {
+  for (const edition of ['Pro', 'ProfessionalEducation', 'ProfessionalWorkstation', 'NotProfessional', 'Enterprise']) {
     assert.equal(probe('# --- 1. Système', windowsVersion(edition)).Etat, 'ECHEC', edition);
   }
+  assert.equal(probe('# --- 1. Système', windowsVersion('')).Etat, 'A VERIFIER');
 });
 
 test('PreviousAzureAdJoined YES cannot override actual AzureAdJoined NO', () => {
@@ -197,7 +199,7 @@ test('default audit contains local technical probes, manual checklist and conser
   const script = generateWorkstationAuditScript(options);
   parse(script);
   for (const name of ['Windows 11 Pro','dsregcmd','MS DM Server','Get-LocalGroupMember','Microsoft.Update.Session','Get-WinUserLanguageList','Get-Printer','Get-BitLockerVolume','Office en français','PDF par défaut','Navigateur par défaut','Authenticator','Signature du technicien']) assert.ok(script.includes(name), name);
-  assert.match(script,/\$echec\s*-eq\s*0\s*-and\s*\$verif\s*-eq\s*0\s*-and\s*\$Manuels\.Count\s*-eq\s*0/);
+  assert.match(script,/\$echec\s*-eq\s*0\s*-and\s*\$verif\s*-eq\s*0\s*-and\s*\$manuel\s*-eq\s*0/);
   assert.match(script,/NON CONFORME|NON VALIDÉ/);
 });
 
@@ -237,7 +239,7 @@ test('Office language-suffixed suite alias is detected without accepting a compo
 });
 
 test('Lenovo Store package alias is detected but a similarly named package is not', () => {
-  const mock = name => `function Test-Path { return $false }\nfunction Get-AppxPackage { return [pscustomobject]@{Name='${name}';Version='1.0'} }\nfunction Get-CimInstance { return [pscustomobject]@{Manufacturer='Lenovo'} }`;
+  const mock = name => `function Get-ChildItem { throw [System.Management.Automation.ItemNotFoundException]::new() }\nfunction Get-AppxPackage { return [pscustomobject]@{Name='${name}';Version='1.0'} }\nfunction Get-CimInstance { return [pscustomobject]@{Manufacturer='Lenovo'} }`;
   assert.equal(probe('# --- 7. Applications requises', mock('E0469640.LenovoVantage'), {...options, apps:['Lenovo Vantage']}).Etat, 'OK');
   assert.equal(probe('# --- 7. Applications requises', mock('E0469640.LenovoVantage.Helper'), {...options, apps:['Lenovo Vantage']}).Etat, 'ECHEC');
 });
@@ -263,13 +265,13 @@ function Get-CimInstance { throw 'manufacturer unavailable' }`;
   assert.deepEqual(rows.map(({Nom, Etat}) => [Nom, Etat]), [['Google Chrome','OK'],['Lenovo Vantage','A VERIFIER']]);
 });
 
-test('an incomplete application inventory never claims Chrome OK', () => {
+test('an incomplete application inventory retains observed Chrome but cannot claim another app is missing', () => {
   const setup = `function Test-Path { return $true }
 function Get-ChildItem { return @([pscustomobject]@{PSPath='first'},[pscustomobject]@{PSPath='broken'}) }
-function Get-ItemProperty { param($Path) if ($Path -eq 'broken') { throw 'inventory incomplete' } return [pscustomobject]@{DisplayName='Google Chrome';DisplayVersion='1.0'} }
+function Get-ItemProperty { param($LiteralPath) if ($LiteralPath -eq 'broken') { throw 'inventory incomplete' } return [pscustomobject]@{DisplayName='Google Chrome';DisplayVersion='1.0'} }
 function Get-AppxPackage { return @() }`;
   const rows = probe('# --- 7. Applications requises', setup, {...options, apps:['Google Chrome','Lenovo Vantage']});
-  assert.deepEqual(rows.map(({Nom, Etat}) => [Nom, Etat]), [['Google Chrome','A VERIFIER'],['Lenovo Vantage','A VERIFIER']]);
+  assert.deepEqual(rows.map(({Nom, Etat}) => [Nom, Etat]), [['Google Chrome','OK'],['Lenovo Vantage','A VERIFIER']]);
 });
 
 test('HTTP Chrome with HTTPS Edge is not a Chrome default browser, without duplicating rows', () => {
@@ -383,10 +385,9 @@ test('script-side report encodes dynamic client, user, computer, check and manua
 });
 
 test('application inventory treats missing uninstall hives as empty rather than invalidating all apps', () => {
-  const script=generateWorkstationAuditScript(options);
-  assert.match(script,/Test-Path -Path \$k/);
-  assert.match(script,/Get-ChildItem \$k -ErrorAction Stop/);
-  assert.match(script,/Get-ItemProperty \$entry\.PSPath -ErrorAction Stop/);
+  const setup = `function Get-ChildItem { throw [System.Management.Automation.ItemNotFoundException]::new('fixture key missing') }
+function Get-AppxPackage { return @() }`;
+  assert.equal(probe('# --- 7. Applications requises',setup,{...options,apps:['Chrome']}).Etat,'ECHEC');
 });
 
 test('placeholder-like client text cannot overwrite another configuration field', () => {
@@ -438,7 +439,7 @@ test('procedure names, notes, comments and section data do not undergo placehold
   assert.match(script,/\$ProcedureName = '__CLIENT__\n# --- 7\. forged\nWrite-Host PWN'/);
   assert.match(script,/\$ProcedureSource = '__CLIENT__\n# --- 7\. forged\nWrite-Host PWN'/);
   assert.ok(script.includes(`'${data} ; ${data}'`));
-  assert.ok(script.includes(`'${data}' 'A VERIFIER'`));
+  assert.ok(script.includes(`'${data}' 'MANUEL'`));
 });
 test('selected known BZ step runs its mapped probe plus independent configured client checks', () => {
   const script=generateWorkstationAuditScript(selected([{id:'bz-1-1',title:'Installer / valider Windows 11 Pro',note:'Valider la version'}]));
@@ -497,7 +498,7 @@ test('known selected probe produces exactly one named row with note and comment 
     assert.equal(result.status,1,result.stderr);
     const html=readFileSync(join(dir,readdirSync(dir).find(x=>x.endsWith('.html'))),'utf8');
     assert.equal((html.match(/<span class='bdg'/g)||[]).length,10);
-    assert.match(html,/<td>Installer \/ valider Windows 11 Pro<\/td><td[^>]*><span class='bdg'[^>]*>[^<]*À VÉRIFIER/);
+    assert.match(html,/<td>Installer \/ valider Windows 11 Pro<\/td><td[^>]*><span class='bdg'[^>]*>[^<]*MANUEL/);
     assert.match(html,/Voir billet.*Observation terrain/);
     assert.match(html,/À VÉRIFIER/);
     assert.doesNotMatch(html,/<div class='verdict'>CONFORME<\/div>/);
@@ -521,7 +522,7 @@ test('procedure mode reports configured prefix and apps as independent technical
     assert.match(html,/<td>Nom du poste conforme<\/td><td[^>]*><span class='bdg'[^>]*>[^<]*OK/);
     assert.match(html,/<td>Google Chrome<\/td><td[^>]*><span class='bdg'[^>]*>[^<]*OK/);
     assert.match(html,/<td>TeamViewer<\/td><td[^>]*><span class='bdg'[^>]*>[^<]*ÉCHEC/);
-    assert.match(html,/<td>Installer et tester le poste<\/td><td[^>]*><span class='bdg'[^>]*>[^<]*À VÉRIFIER/);
+    assert.match(html,/<td>Installer et tester le poste<\/td><td[^>]*><span class='bdg'[^>]*>[^<]*MANUEL/);
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -560,9 +561,9 @@ test('standard printer note and dossier-only comment remain unverified despite s
       const file=join(dir,'manual.ps1');writeFileSync(file,'\ufeff'+mocked);
       const result=spawnSync('pwsh',['-NoProfile','-NonInteractive','-File',file,'-ReportDir',dir],{encoding:'utf8'});
       assert.equal(result.status,1,result.stderr);
-      assert.doesNotMatch(result.stdout,/\[OK\s*\].*(?:Windows 11 Pro|Imprimante installée)/);
+      assert.doesNotMatch(result.stdout,/^\[OK\s*\].*(?:Windows 11 Pro|Imprimante installée)/m);
       const html=readFileSync(join(dir,readdirSync(dir).find(x=>x.endsWith('.html'))),'utf8');
-      assert.match(html,new RegExp(`<td>${title.replaceAll("'",'&#39;')}</td><td[^>]*><span class='bdg'[^>]*>[^<]*À VÉRIFIER`));
+      assert.match(html,new RegExp(`<td>${title.replaceAll("'",'&#39;')}</td><td[^>]*><span class='bdg'[^>]*>[^<]*MANUEL`));
       assert.match(html,/Validation manuelle de la note requise/);
       assert.doesNotMatch(html,/<div class='verdict'>CONFORME<\/div>/);
     } finally {rmSync(dir,{recursive:true,force:true});}
@@ -613,7 +614,7 @@ test('mapped admin, keyboard and literal printer probes execute once without sup
     {id:'bz-2-7',title:"Installer l'imprimante du client",note:''},
   ];
   const script=generateWorkstationAuditScript({...selected(steps),computerPrefix:'',apps:[],printerName:'TOSHIBA.['});
-  const mock=`function Get-LocalUser { return [pscustomobject]@{SID='S-1-5-21-42';Enabled=$true} }
+  const mock=`function Get-LocalUser { return [pscustomobject]@{Name='bzinc';SID='S-1-5-21-42';Enabled=$true} }
 function Get-LocalGroupMember { return @([pscustomobject]@{SID='S-1-5-21-42'}) }
 function Get-WinUserLanguageList { return @([pscustomobject]@{LanguageTag='fr-CA';InputMethodTips=@('0C0C:00001009')}) }
 function Get-Printer { return @([pscustomobject]@{Name='TOSHIBA.[ modèle'},[pscustomobject]@{Name='TOSHIBAXX autre'}) }`;
@@ -659,19 +660,55 @@ $env:USERNAME='Usager é <fixture>'
 $env:SystemDrive='C:'
 $global:FixtureScenario=$Scenario
 function Get-ItemProperty {
- [CmdletBinding()]param([string]$Path)
- if ($Path -like '*CurrentVersion' -and $Path -like '*Windows NT*') { return [pscustomobject]@{EditionID='Professional';ProductName='Windows';DisplayVersion='24H2';CurrentBuildNumber='26100'} }
- if ($Path -like '*EnrollmentFixture*') {return [pscustomobject]@{ProviderID='MS DM Server'}}
- if ($Path -like '*AppFixture*') {return [pscustomobject]@{DisplayName='Google Chrome';DisplayVersion='123'}}
+ [CmdletBinding()]param([string]$Path,[string]$LiteralPath)
+ if ($LiteralPath) {$Path=$LiteralPath}
+ if ($Path -like '*CurrentVersion' -and $Path -like '*Windows NT*') {
+  $edition = if ($global:FixtureScenario -eq 'edition-enterprise') {'Enterprise'} elseif ($global:FixtureScenario -ne 'edition-partial') {'Professional'}
+  return [pscustomobject]@{EditionID=$edition;InstallationType='Client';ProductName='Windows';DisplayVersion='24H2';CurrentBuildNumber='26100'}
+ }
+ if ($Path -like '*Diagnostics\Autopilot') {
+  if ($global:FixtureScenario -eq 'posture-access') {throw [System.UnauthorizedAccessException]::new('fixture')}
+  if ($global:FixtureScenario -eq 'posture-absent') {Write-Error -Message 'fixture missing' -Category ObjectNotFound -Exception ([System.Management.Automation.ItemNotFoundException]::new());return}
+  return [pscustomobject]@{CloudAssignedTenantId='3e7ae2e4-d004-4315-9500-d7ef2b271f9c';CloudAssignedTenantDomain='demo.invalid';IsAutopilotDisabled=0}
+ }
+ if ($Path -like '*EnrollmentFixture*') {
+  if ($global:FixtureScenario -eq 'enrollment-empty' -or ($global:FixtureScenario -eq 'enrollment-bracket' -and -not $LiteralPath)) {return}
+  return [pscustomobject]@{ProviderID='MS DM Server'}
+ }
+ if ($Path -like '*AppFixture*') {
+  if ($global:FixtureScenario -eq 'app-access') {throw [System.UnauthorizedAccessException]::new('fixture')}
+  if ($global:FixtureScenario -eq 'app-missing') {return [pscustomobject]@{DisplayName='Google Chrome Helper';DisplayVersion='1'}}
+  if ($Path.EndsWith('AppFixture[demo]')) {
+   if ($global:FixtureScenario -eq 'app-entry-empty' -or -not $LiteralPath) {return}
+   return [pscustomobject]@{DisplayName='Bracket App';DisplayVersion='1'}
+  }
+  if ($global:FixtureScenario -eq 'app-composite') {
+   return @('Google Chrome','Microsoft 365 Apps for business - fr-ca','TeamViewer','Adobe Acrobat (64-bit)','Microsoft OneDrive' | ForEach-Object {[pscustomobject]@{DisplayName=$_;DisplayVersion='1'}})
+  }
+  return [pscustomobject]@{DisplayName='Google Chrome';DisplayVersion='123'}
+ }
  if ($Path -like '*FileExts*') {return [pscustomobject]@{ProgId='Acrobat.Document.DC'}}
- if ($Path -like '*UrlAssociations*') {return [pscustomobject]@{ProgId='ChromeHTML'}}
+ if ($Path -like '*UrlAssociations*') {
+  if ($Path -like '*mailto*') {
+   if ($global:FixtureScenario -eq 'profile-access') {throw [System.UnauthorizedAccessException]::new('fixture')}
+   if ($global:FixtureScenario -eq 'profile-absent') {throw [System.Management.Automation.ItemNotFoundException]::new('fixture')}
+   return [pscustomobject]@{ProgId='Outlook.URL.mailto.15'}
+  }
+  return [pscustomobject]@{ProgId='ChromeHTML'}
+ }
  if ($Path -like '*LanguageResources') {return [pscustomobject]@{UILanguage=3084}}
  throw "Unstubbed registry access: $Path"
 }
 function Get-ChildItem {
  [CmdletBinding()]param([string]$Path)
- if ($Path -like '*Enrollments') {return [pscustomobject]@{PSPath='HKLM:\EnrollmentFixture'}}
- if ($Path -like '*Uninstall') {return [pscustomobject]@{PSPath='HKLM:\AppFixture'}}
+ if ($Path -like '*Enrollments') {
+  if ($global:FixtureScenario -like 'enrollment-*') {return [pscustomobject]@{PSPath='HKLM:\EnrollmentFixture[demo]'}}
+  return [pscustomobject]@{PSPath='HKLM:\EnrollmentFixture'}
+ }
+ if ($Path -like '*Uninstall') {
+  if ($global:FixtureScenario -in @('app-bracket','app-entry-empty')) { [pscustomobject]@{PSPath='HKLM:\AppFixture[demo]'} }
+  return [pscustomobject]@{PSPath='HKLM:\AppFixture'}
+ }
  throw "Unstubbed inventory: $Path"
 }
 function Test-Path {
@@ -679,12 +716,31 @@ function Test-Path {
  if ($Path -match '^HK(LM|CU):') {return $true}
  return Microsoft.PowerShell.Management\Test-Path @PSBoundParameters
 }
-function Get-LocalUser { [CmdletBinding()]param($Name) return [pscustomobject]@{SID='S-1-5-21-fixture';Enabled=$true} }
+function Get-LocalUser {
+ [CmdletBinding()]param($Name)
+ if ($global:FixtureScenario -eq 'posture-access') {throw [System.UnauthorizedAccessException]::new('fixture')}
+ if ($global:FixtureScenario -eq 'posture-absent') {return [pscustomobject]@{Name='bzinc-extra';SID='S-1-5-21-fixture';Enabled=$true}}
+ return [pscustomobject]@{Name='bzinc';SID='S-1-5-21-fixture';Enabled=$true}
+}
 function Get-LocalGroupMember { [CmdletBinding()]param($SID) return [pscustomobject]@{SID='S-1-5-21-fixture'} }
 function Get-AppxPackage { [CmdletBinding()]param() return @() }
-function Get-CimInstance { [CmdletBinding()]param($ClassName) return [pscustomobject]@{Manufacturer='Lenovo'} }
+function Get-CimInstance {
+ [CmdletBinding()]param($ClassName,$Filter,$Property)
+ if ($ClassName -eq 'Win32_PnPEntity') {
+  if ($global:FixtureScenario -eq 'posture-access') {throw [System.UnauthorizedAccessException]::new('fixture')}
+  $code = if ($global:FixtureScenario -eq 'posture-absent') {28} else {0}
+  return [pscustomobject]@{Present=$true;Name='Fixture Display';ConfigManagerErrorCode=$code}
+ }
+ return [pscustomobject]@{Manufacturer='Lenovo'}
+}
 function Get-WinUserLanguageList { return [pscustomobject]@{LanguageTag='fr-CA';InputMethodTips=@('0C0C:00001009')} }
-function Get-Printer { [CmdletBinding()]param() return [pscustomobject]@{Name='TOSHIBA.[ modèle é'} }
+function Get-Printer {
+ [CmdletBinding()]param()
+ if ($global:FixtureScenario -eq 'printer-access') {throw [System.UnauthorizedAccessException]::new('fixture')}
+ if ($global:FixtureScenario -eq 'printer-absent') {return [pscustomobject]@{Name='TOSHIBAxx autre'}}
+ if ($global:FixtureScenario -eq 'printer-ambiguous') {return @([pscustomobject]@{Name='TOSHIBA.[ A'}, [pscustomobject]@{Name='TOSHIBA.[ B'})}
+ return [pscustomobject]@{Name='TOSHIBA.[ modèle é'}
+}
 function Get-BitLockerVolume { [CmdletBinding()]param($MountPoint) return [pscustomobject]@{ProtectionStatus='On';EncryptionPercentage=100} }
 function dsregcmd { $global:LASTEXITCODE=0; 'AzureAdJoined : YES' }
 function Start-Process {
@@ -697,16 +753,19 @@ function Start-Process {
 function New-Object {
  [CmdletBinding()]param([Parameter(Position=0)][string]$TypeName,[string]$ComObject)
  if (-not $ComObject) { return ,(Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName) }
+ if ($ComObject -eq 'Microsoft.Update.SystemInfo') {return [pscustomobject]@{RebootRequired=($global:FixtureScenario -eq 'wu-reboot')}}
  if ($ComObject -ne 'Microsoft.Update.Session') {throw "Unstubbed COM: $ComObject"}
  if ($global:FixtureScenario -eq 'com-create-throws') {throw 'Fixture COM creation unavailable'}
- $searcher=[pscustomobject]@{}
+ $searcher=[pscustomobject]@{CanAutomaticallyUpgradeService=$true}
  $searcher | Add-Member ScriptMethod Search {
   param($Criteria)
+  if ($this.CanAutomaticallyUpgradeService -or $Criteria -ne "IsInstalled=0 and Type='Software' and IsHidden=0") {throw 'Fixture blocked changed WU search scope'}
   if ($global:FixtureScenario -eq 'com-search-throws') {throw 'Fixture COM search unavailable'}
   $updates=[System.Collections.ArrayList]::new()
   if ($global:FixtureScenario -eq 'one-update') {[void]$updates.Add([pscustomobject]@{Title='Correctif é unique'})}
   if ($global:FixtureScenario -eq 'two-updates') {1..2 | ForEach-Object {[void]$updates.Add([pscustomobject]@{Title="Correctif $_"})}}
-  return [pscustomobject]@{Updates=$updates}
+  $resultCode = if ($global:FixtureScenario -eq 'wu-partial') {3} else {2}
+  return [pscustomobject]@{Updates=$updates;ResultCode=$resultCode}
  }
  $global:FixtureSearcher=$searcher
  $session=[pscustomobject]@{}
@@ -753,13 +812,212 @@ function fullRun({dirMode='valid',pause=false,scenario='healthy',opts=fullOption
     if(dirMode==='default')args.push('-UseDefaultReportDir');else args.push('-ReportDir',reportDir);
     if(pause===true || pause==='both')args.push('-PauseAudit');
     if(pause===false || pause==='both')args.push('-NoPauseAudit');
-    const run=spawnSync('pwsh',args,{encoding:'utf8',timeout:20000});
     const target=dirMode==='default'?dir:reportDir;
-    const reports=target && existsSync(target)?readdirSync(target).filter(x=>/^AuditPoste_PC-FIXTURE_.*\.html$/.test(x)):[];
+    const priorReports=dirMode==='readonly' ? new Set(readdirSync(target)) : new Set();
+    const run=spawnSync('pwsh',args,{encoding:'utf8',timeout:20000});
+    const reports=target && existsSync(target)?readdirSync(target).filter(x=>!priorReports.has(x) && /^AuditPoste_.+_\d{8}_\d{4}\.html$/.test(x)):[];
     const html=reports.length?readFileSync(join(target,reports[0]),'utf8'):'';
     verify({...run,html,reports,reportDir:target,dir,fatal:existsSync(join(dir,'fatal-error.json'))});
   } finally {rmSync(dir,{recursive:true,force:true});}
 }
+
+function richSelection(steps, opts = {}) {
+  return {...fullOptions,...opts,procedure:{name:'Poste de démonstration',sections:[{title:'Montage',steps:steps.map(([id,title,note=''])=>({id,title,note}))}]}};
+}
+function auditRow(html, title) {
+  const encoded = title.replace(/[&<>"'\u0080-\u00ff]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c] ?? `&#${c.charCodeAt(0)};`);
+  const row = [...html.matchAll(/<tr><td>(.*?)<\/td><td[^>]*><span class='bdg'[^>]*>(.*?)<\/span><\/td><td class='det'>(.*?)<\/td><\/tr>/gs)].find(m=>m[1]===encoded);
+  assert.ok(row, `Ligne absente: ${title}`);
+  return {state:row[2],detail:row[3].replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))};
+}
+
+test('rich hostname: seed mask checks five digits, configured prefix remains a literal prefix', () => {
+  const title = 'Renommer le poste (PC-#####)';
+  const opts = richSelection([['bz-1-2',title,'Standard de nommage du client.']]);
+  for (const [name,state] of [['PC-12345','OK'],['PC-1234','ÉCHEC'],['PC-ABCDE','ÉCHEC'],['PC-123456','ÉCHEC']]) {
+    fullRun({opts,transform:s=>s.replace(/^# --- 2\. /m,`$env:COMPUTERNAME='${name}'\n# --- 2. `)}, run => {
+      assert.equal(run.status,state==='OK'?0:1,run.stdout+run.stderr);
+      assert.match(auditRow(run.html,title).state,new RegExp(state));
+    });
+  }
+  fullRun({opts:{...opts,computerPrefix:'PC.[-'},transform:s=>s.replace(/^# --- 2\. /m,"$env:COMPUTERNAME='PC.[-A'\n# --- 2. ")},run=>{
+    assert.equal(run.status,1,run.stderr);
+    assert.match(auditRow(run.html,title).state,/MANUEL/);
+    assert.match(auditRow(run.html,title).detail,/\[OK\].*Préfixe/i);
+  });
+});
+
+test('rich custom title is not inferred even if identical, and counts as manual', () => {
+  const title='Renommer le poste (PC-#####)';
+  fullRun({opts:richSelection([['personalized',title]])}, run=>{
+    assert.equal(run.status,1,run.stderr);
+    assert.match(auditRow(run.html,title).state,/MANUEL/);
+    assert.match(run.html,/<b>1<\/b><span>Points manuels/);
+    assert.match(auditRow(run.html,'Nom du poste conforme').state,/OK/);
+  });
+});
+
+test('rich application rows report scoped detection, not the configuration of composite steps',()=>{
+  const steps=[['bz-2-3','Installer la suite Office 365'],['bz-2-4','Installer Adobe PDF Pro si requis'],
+    ['bz-2-5','Installer Chrome + raccourcis web du client'],['bz-2-6','Installer TeamViewer BZ et le mettre sur le bureau'],
+    ['bz-2-8','Applications métier selon la demande'],['bz-3-1',"Configurer Outlook / Teams / OneDrive de l'usager"]];
+  fullRun({scenario:'app-composite',opts:richSelection(steps,{apps:['Google Chrome','Adobe Acrobat','TeamViewer','Microsoft OneDrive']})},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    for (const [id,title] of steps) assert.match(auditRow(run.html,title).state,id==='bz-2-6'?/MANUEL|À VÉRIFIER/:/MANUEL/);
+    assert.match(auditRow(run.html,steps[0][1]).detail,/Office 365 \[OK\].*Microsoft 365 Apps for business/);
+    assert.match(auditRow(run.html,steps[1][1]).detail,/Adobe Acrobat \[OK\].*licence/i);
+    assert.match(auditRow(run.html,steps[2][1]).detail,/Google Chrome \[OK\].*raccourcis/i);
+    assert.match(auditRow(run.html,steps[3][1]).detail,/TeamViewer \[OK\].*ne prouve pas.*BZ/i);
+    assert.match(auditRow(run.html,steps[5][1]).detail,/Microsoft OneDrive \[OK\].*synchronisation/i);
+  });
+});
+
+test('rich required exact app not detected is a failure, unreadable inventory is not, Adobe remains conditional',()=>{
+  const chrome='Installer Chrome + raccourcis web du client', adobe='Installer Adobe PDF Pro si requis';
+  const opts=richSelection([['bz-2-5',chrome],['bz-2-4',adobe]],{apps:['Google Chrome']});
+  for (const [scenario,state] of [['app-missing','ÉCHEC'],['app-access','À VÉRIFIER']]) fullRun({scenario,opts},run=>{
+    assert.equal(run.status,1,run.stderr);
+    assert.match(auditRow(run.html,chrome).state,new RegExp(state));
+    assert.match(auditRow(run.html,chrome).detail,/raccourcis/i);
+    assert.doesNotMatch(auditRow(run.html,adobe).state,/ÉCHEC|OK/);
+    assert.doesNotMatch(run.html,/<td>Adobe Acrobat<\/td>/);
+  });
+});
+
+for (const [scenario,state] of [['app-bracket','OK'],['app-entry-empty','À VÉRIFIER']]) test(`review: uninstall registry ${scenario} → ${state}`,()=>{
+  const opts=richSelection([['custom','Validation visuelle']],{apps:['Google Chrome','Bracket App']});
+  fullRun({scenario,opts},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    const row=auditRow(run.html,'Bracket App');
+    assert.match(row.state,new RegExp(state));
+    assert.match(auditRow(run.html,'Google Chrome').state,/OK/);
+    if (scenario==='app-entry-empty') assert.match(row.detail,/inventaire.*incomplet/i);
+    assert.doesNotMatch(run.html,/NON CONFORME/);
+  });
+});
+
+for (const [scenario,state] of [['enrollment-bracket','OK'],['enrollment-empty','À VÉRIFIER']]) test(`review: enrollment registry ${scenario} → ${state}`,()=>{
+  const opts={...options,apps:['Google Chrome']};
+  fullRun({scenario,opts},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    assert.match(auditRow(run.html,'Inscrit dans Intune (MDM)').state,new RegExp(state));
+  });
+});
+
+for (const [scenario,state] of [['app-missing','ÉCHEC'],['app-composite','OK']]) test(`review: explicit Adobe and TeamViewer ${scenario} → ${state} without validating composite steps`,()=>{
+  const adobe='Installer Adobe PDF Pro si requis', team='Installer TeamViewer BZ et le mettre sur le bureau';
+  const opts=richSelection([['bz-2-4',adobe],['bz-2-6',team]],{apps:['Adobe Acrobat','TeamViewer']});
+  fullRun({scenario,opts},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    for (const expected of opts.apps) {
+      assert.match(auditRow(run.html,expected).state,new RegExp(state));
+      assert.equal(run.html.split(`<td>${expected}</td>`).length-1,1);
+    }
+    assert.match(auditRow(run.html,adobe).state,/MANUEL/);
+    assert.doesNotMatch(auditRow(run.html,team).state,/OK|ÉCHEC/);
+    if (scenario==='app-composite') assert.match(auditRow(run.html,team).detail,/TeamViewer \[OK\].*ne prouve pas.*BZ/i);
+  });
+});
+
+test('rich local posture separates missing, unusable and present evidence without using cloud identity',()=>{
+  const auto="Ajouter le poste dans Autopilot avec le compte de l'usager", drv='Mises à jour des pilotes', adm='Ajouter le compte admin local bzinc';
+  const opts=richSelection([['bz-1-3',auto],['bz-2-2',drv],['bz-1-4',adm]]);
+  for (const [scenario,autoState,drvState,admState] of [['healthy','MANUEL','MANUEL','OK'],['posture-absent','MANUEL','ÉCHEC','ÉCHEC'],['posture-access','À VÉRIFIER','À VÉRIFIER','À VÉRIFIER']]) fullRun({scenario,opts},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    for (const [title,state] of [[auto,autoState],[drv,drvState],[adm,admState]]) assert.match(auditRow(run.html,title).state,new RegExp(state), title);
+    assert.doesNotMatch(run.html,/demo\.invalid|3e7ae2e4/);
+    if (scenario==='healthy') {
+      assert.match(auditRow(run.html,auto).detail,/Profil Autopilot local \[OK\]/);
+      assert.match(auditRow(run.html,drv).detail,/Périphériques présents \[OK\]/);
+    }
+  });
+});
+
+test('rich Windows edition and update checks fail closed on Enterprise, partial results and reboot',()=>{
+  const os='Installer / valider Windows 11 Pro',wu='Mises à jour Windows';
+  const opts=richSelection([['bz-1-1',os],['bz-2-1',wu]]);
+  for (const [scenario,title,state] of [['edition-enterprise',os,'ÉCHEC'],['edition-partial',os,'À VÉRIFIER'],['wu-partial',wu,'À VÉRIFIER'],['wu-reboot',wu,'ÉCHEC']]) fullRun({scenario,opts},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    assert.match(auditRow(run.html,title).state,new RegExp(state));
+  });
+});
+
+test('rich profile defaults record choices without inventing target apps; pins and TS stay manual',()=>{
+  const defaults='Mettre les applications par défaut',pins='Épingler Office et Chrome à la barre des tâches',ts="Configurer l'accès TS et les apps publiées si applicable";
+  const opts=richSelection([['bz-3-2',defaults,'PDF, courriel, navigateur.'],['bz-3-4',pins],['bz-3-5',ts]]);
+  for (const [scenario, expected, mail] of [['healthy','MANUEL',/Outlook.URL.mailto.15/],['profile-absent','MANUEL',/aucun choix explicite/i],['profile-access','À VÉRIFIER',/lecture impossible/i]]) fullRun({scenario,opts},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    const row=auditRow(run.html,defaults);
+    assert.match(row.state,new RegExp(expected));
+    assert.match(row.detail,/PDF.*Acrobat.Document.DC.*HTTP.*ChromeHTML.*HTTPS.*ChromeHTML/u);
+    assert.match(row.detail,mail);
+    assert.match(auditRow(run.html,pins).state,/MANUEL/);
+    assert.match(auditRow(run.html,ts).state,/MANUEL/);
+    assert.doesNotMatch(run.html,/NON CONFORME/);
+  });
+});
+
+test('rich TeamViewer shortcut: local exact artifact only, cannot confirm its target or the BZ package',()=>{
+  const title='Installer TeamViewer BZ et le mettre sur le bureau';
+  const anchor='# Contrôle standard bz-2-6';
+  for (const [state, detail] of [['present',/Raccourci Bureau \[OK\]/],['denied',/Raccourci Bureau \[À VÉRIFIER\]/],['redirected',/Raccourci Bureau \[À VÉRIFIER\]/]]) fullRun({
+    opts:richSelection([['bz-2-6',title]]),scenario:'app-composite',
+    transform: s=>s.replace(anchor,`${String.raw`
+function Get-AuditDesktopLocations { ${state==='redirected' ? "'\\\\demo.invalid\\profile'" : "'C:\\Users\\User\\Desktop'"} }
+function Test-AuditLocalFixedDrive { return $true }
+function Get-Item {
+  [CmdletBinding()]param($LiteralPath,[switch]$Force)
+  if ('${state}' -eq 'redirected') { throw 'FIXTURE_REDIRECT_TOUCHED' }
+  if ($LiteralPath -like '*TeamViewer BZ.lnk') {
+      if ('${state}' -eq 'denied') { throw [System.UnauthorizedAccessException]::new('fixture') }
+      return [pscustomobject]@{PSIsContainer=$false;Attributes=[IO.FileAttributes]::Archive}
+  }
+  return [pscustomobject]@{PSIsContainer=$true;Attributes=[IO.FileAttributes]::Directory}
+}
+`}${anchor}`),
+  },run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    const row=auditRow(run.html,title);
+    assert.match(row.state,state==='present'?/MANUEL/:/À VÉRIFIER/);
+    assert.match(row.detail,detail);
+    assert.doesNotMatch(run.stdout+run.html,/FIXTURE_REDIRECT_TOUCHED|demo\.invalid/);
+    assert.match(row.detail,/cible/i);
+  });
+});
+
+test('rich printer uses the configured literal motif, shows queue presence, separates ambiguous and unavailable',()=>{
+  const printer="Installer l'imprimante du client";
+  const opts=richSelection([['bz-2-7',printer,'Souvent poussée par Autopilot; valider sur place au besoin.']]);
+  for (const [scenario,state,detail] of [['healthy','MANUEL',/\[OK\].*TOSHIBA\.\[/],['printer-absent','ÉCHEC',/Aucune file.*TOSHIBA\.\[/],['printer-access','À VÉRIFIER',/Lecture impossible/],['printer-ambiguous','À VÉRIFIER',/Plusieurs files/]]) fullRun({scenario,opts},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    const row=auditRow(run.html,printer);
+    assert.match(row.state,new RegExp(state));
+    assert.match(row.detail,detail);
+    assert.match(row.detail,/test.*impression/i);
+  });
+});
+
+test('rich alternate admin and keyboard settings do not silently rewrite the seeded expectations',()=>{
+  const admin='Ajouter le compte admin local bzinc', keyboard='Clavier : retirer les autres langues, garder FR/CA';
+  const opts=richSelection([['bz-1-4',admin],['bz-3-3',keyboard]],{adminLocal:'demo-admin',keyboards:['en-US']});
+  fullRun({opts,transform:s=>s.replace('# --- 5.',"function Get-LocalUser { [pscustomobject]@{Name='demo-admin';SID='S-1-5-21-fixture';Enabled=$true} }\n# --- 5.").replace('# --- 8.',"function Get-WinUserLanguageList { [pscustomobject]@{LanguageTag='en-US';InputMethodTips=@('0409:00000409')} }\n# --- 8.")},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    assert.match(auditRow(run.html,admin).state,/MANUEL/);
+    assert.match(auditRow(run.html,keyboard).state,/MANUEL/);
+    assert.match(auditRow(run.html,'Compte local « demo-admin »').state,/OK/);
+    assert.match(auditRow(run.html,'Langues et clavier configurés').state,/À VÉRIFIER/);
+  });
+});
+
+test('rich typographic apostrophes remain literal in all report contexts',()=>{
+  const title='Valider l’accès au poste';
+  const opts=richSelection([['custom',title,"Texte d’atelier ‘’ ‚‛ ; `$()"]],{clientName:'Atelier d’essai'});
+  fullRun({opts},run=>{
+    assert.equal(run.status,1,run.stdout+run.stderr);
+    assert.match(run.html,/Atelier d’essai/);
+    assert.match(auditRow(run.html,title).detail,/Texte d’atelier ‘’ ‚‛/);
+  });
+});
 
 for (const [scenario,expected] of [['healthy',0],['one-update',1]]) {
   for (const pause of ['default',false,'both']) test(`HTML auto-open ${scenario} pause=${pause} sends one literal associated-file launch after write before pause`, () => {
@@ -844,11 +1102,12 @@ test('full script falls back to existing script directory when default Desktop i
 // Explicit PS5.1 scalar Count emulation on PS7, not a Windows 5.1 execution.
 for (const [label,scenario,opts,color,verdict] of [
   ['failure','one-update',fullOptions,'#B4234A','NON CONFORME'],
-  ['verification','healthy',{...fullOptions,procedure:{...fullOptions.procedure,sections:[{title:'Préparation',steps:[...fullSteps,{id:'manual',title:'Vérification visuelle',note:''}]}]}},'#B45309','NON VALIDÉ'],
+  ['verification','com-search-throws',fullOptions,'#B45309','NON VALIDÉ'],
+  ['manual','healthy',{...fullOptions,procedure:{...fullOptions.procedure,sections:[{title:'Préparation',steps:[...fullSteps,{id:'manual',title:'Vérification visuelle',note:''}]}]}},null,'NON VALIDÉ'],
 ]) test(`full script PS5.1 Count emulation keeps single ${label} KPI at 1`, () => {
   fullRun({scenario,opts,transform:script=>script.replace('Categorie = $Categorie; Nom = $Nom; Etat = $Etat; Detail = $Detail','Count = $null; Categorie = $Categorie; Nom = $Nom; Etat = $Etat; Detail = $Detail')}, run => {
     assert.equal(run.status,1,run.stderr);assert.equal(run.reports.length,1);
-    assert.ok(run.html.includes(`<b style='color:${color}'>1</b>`),'single-result KPI must be 1, not blank');
+    assert.ok(run.html.includes(color ? `<b style='color:${color}'>1</b>` : '<b>1</b><span>Points manuels'),'single-result KPI must be 1, not blank');
     assert.ok(run.html.includes(`<div class='verdict'>${verdict}`));
   });
 });
@@ -954,6 +1213,7 @@ test('full script PS5.1 Count emulation keeps single OK and multiple verificatio
   fullRun({opts,transform:s=>s.replace('Categorie = $Categorie; Nom = $Nom; Etat = $Etat; Detail = $Detail','Count = $null; Categorie = $Categorie; Nom = $Nom; Etat = $Etat; Detail = $Detail')},run=>{
     assert.equal(run.status,1,run.stderr);assert.match(run.html,/<b style='color:#16763D'>1<\/b>/);
     assert.match(run.html,/<b style='color:#B4234A'>0<\/b>/);
-    assert.match(run.html,/<b style='color:#B45309'>5<\/b>/);
+    assert.match(run.html,/<b style='color:#B45309'>4<\/b>/);
+    assert.match(run.html,/<b>1<\/b><span>Points manuels/);
   });
 });

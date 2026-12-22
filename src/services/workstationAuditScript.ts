@@ -20,11 +20,59 @@ export const DEFAULT_WORKSTATION_AUDIT_OPTIONS: WorkstationAuditOptions = {
 };
 
 function psLiteral(value: string): string {
-  return "'" + value.replace(/'/g, "''") + "'";
+  return "'" + value.replace(/['\u2018\u2019\u201a\u201b]/g, quote => quote + quote) + "'";
 }
 function psArray(values: string[]): string {
   return values.map(psLiteral).join(', ');
 }
+
+const APP_PROBES = String.raw`
+function Read-AppInventory {
+    if ($script:AppInventory) { return $script:AppInventory }
+    $names = @()
+    $packages = @()
+    $readable = $true
+    $keys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+              'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+    # The launcher uses the native host. A 32-bit host on 64-bit Windows cannot rule out missing entries.
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $readable = $false }
+    foreach ($key in $keys) {
+        try {
+            foreach ($entry in @(Get-ChildItem $key -ErrorAction Stop)) {
+                try {
+                    # PSPath vient du fournisseur : ne pas interpréter les crochets comme des jokers.
+                    $properties = Get-ItemProperty -LiteralPath $entry.PSPath -ErrorAction Stop
+                    if ($null -eq $properties) { $readable = $false }
+                    else { $names += @($properties) }
+                } catch { $readable = $false }
+            }
+        } catch { if ($_.Exception -isnot [System.Management.Automation.ItemNotFoundException]) { $readable = $false } }
+    }
+    try { $packages = @(Get-AppxPackage -ErrorAction Stop) } catch { $readable = $false }
+    $script:AppInventory = @{ Names = $names; Packages = $packages; Readable = $readable }
+    return $script:AppInventory
+}
+
+function Test-AppEvidence([string]$label,[string[]]$names,[string[]]$packages,[string]$missing = 'ECHEC',[string]$namePattern = '') {
+    try {
+        $inventory = Read-AppInventory
+        $hit = $inventory.Names | Where-Object {
+            $name = ([string]$_.DisplayName).Trim()
+            $name -and ($names -contains $name -or ($namePattern -and $name -match $namePattern))
+        } | Select-Object -First 1
+        $hitAppx = $inventory.Packages | Where-Object { $_.Name -and $packages -contains ([string]$_.Name).Trim() } | Select-Object -First 1
+        if ($hit) { Add-Check 'Applications' $label 'OK' ("{0} {1} (entrée d’inventaire)" -f $hit.DisplayName, $hit.DisplayVersion) }
+        elseif ($hitAppx) { Add-Check 'Applications' $label 'OK' ("Application Store : {0} {1} (session courante)" -f $hitAppx.Name, $hitAppx.Version) }
+        elseif (-not $inventory.Readable) { Add-Check 'Applications' $label 'A VERIFIER' 'Inventaire applicatif indisponible ou incomplet' }
+        elseif ($label -eq 'Lenovo Vantage' -and (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).Manufacturer -notmatch 'Lenovo') {
+            Add-Check 'Applications' $label 'A VERIFIER' 'Optionnelle selon le fabricant'
+        } else {
+            Add-Check 'Applications' $label $missing 'Non détectée dans le registre de désinstallation ni dans les applications Store de la session courante'
+        }
+    } catch { Add-Check 'Applications' $label 'A VERIFIER' 'Vérification applicative incomplète' }
+}
+`;
 
 const SCRIPT_TEMPLATE = String.raw`<#
 .SYNOPSIS
@@ -95,12 +143,12 @@ $script:Resultats = New-Object System.Collections.ArrayList
 
 function Add-Check {
     param([string]$Categorie,[string]$Nom,[string]$Etat,[string]$Detail)
-    if ($script:ManualStepRequiresVerification -and $Etat -eq 'OK') {
-        $Etat = 'A VERIFIER'
-        $Detail += ' — Validation manuelle de la note requise'
+    $row = [pscustomobject]@{ Categorie = $Categorie; Nom = $Nom; Etat = $Etat; Detail = $Detail }
+    if ($null -ne $script:StepEvidence) {
+        [void]$script:StepEvidence.Add($row)
+        return
     }
-    [void]$script:Resultats.Add([pscustomobject]@{
-        Categorie = $Categorie; Nom = $Nom; Etat = $Etat; Detail = $Detail })
+    [void]$script:Resultats.Add($row)
     $c = switch ($Etat) { 'OK' {'Green'} 'ECHEC' {'Red'} default {'Yellow'} }
     Write-Host ("[{0,-9}] {1} — {2}" -f $Etat, $Nom, $Detail) -ForegroundColor $c
 }
@@ -112,14 +160,17 @@ Write-Host ""
 
 # --- 1. Système d'exploitation -------------------------------------------
 try {
-    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    $edition = $cv.EditionID; $produit = $cv.ProductName
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+    $edition = [string]$cv.EditionID
     $version = if ($cv.DisplayVersion) { $cv.DisplayVersion } else { $cv.ReleaseId }
-    $build = [int]$cv.CurrentBuildNumber
+    $build = 0
+    if ($edition -notmatch '\A[A-Za-z][A-Za-z0-9]*\z' -or $cv.InstallationType -notin @('Client','Server','Server Core','Nano Server') -or
+        -not [int]::TryParse([string]$cv.CurrentBuildNumber, [ref]$build) -or $build -le 0) { throw 'Édition, type ou build Windows non lisible' }
     $estWin11 = $build -ge 22000
     $estPro = $edition -in @('Professional', 'ProfessionalN')
-    $libelle = "{0}{1} {2} (build {3})" -f ($(if($estWin11){'Windows 11 '}else{'Windows 10 '})), $edition, $version, $build
-    if ($estWin11 -and $estPro) { Add-Check 'Système' 'Windows 11 Pro' 'OK' $libelle }
+    $libelle = "{0}{1} {2} (build {3})" -f ($(if($estWin11 -and $cv.InstallationType -eq 'Client'){'Windows 11 '}else{'Windows '})), $edition, $version, $build
+    if ($cv.InstallationType -ne 'Client') { Add-Check 'Système' 'Windows 11 Pro' 'ECHEC' "$libelle — installation non cliente" }
+    elseif ($estWin11 -and $estPro) { Add-Check 'Système' 'Windows 11 Pro' 'OK' $libelle }
     elseif ($estPro)            { Add-Check 'Système' 'Windows 11 Pro' 'ECHEC' "$libelle — pas Windows 11" }
     else                        { Add-Check 'Système' 'Windows 11 Pro' 'ECHEC' "$libelle — édition non Pro" }
 } catch { Add-Check 'Système' 'Windows 11 Pro' 'A VERIFIER' "Lecture impossible : $($_.Exception.Message)" }
@@ -127,8 +178,13 @@ try {
 # --- 2. Nom du poste -------------------------------------------------------
 if ([string]::IsNullOrWhiteSpace($Config.ComputerPrefix)) {
     Add-Check 'Système' 'Nom du poste conforme' 'A VERIFIER' 'Préfixe du client non défini : valider le nom du poste manuellement'
+} elseif ([string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) {
+    Add-Check 'Système' 'Nom du poste conforme' 'A VERIFIER' 'Nom du poste non lisible'
+} elseif ($script:StandardHostMask -and $Config.ComputerPrefix -eq 'PC-') {
+    $etat = if ($env:COMPUTERNAME -match '\APC-[0-9]{5}\z') { 'OK' } else { 'ECHEC' }
+    Add-Check 'Système' 'Nom du poste conforme' $etat "$env:COMPUTERNAME (format attendu : PC- suivi de cinq chiffres)"
 } elseif ($env:COMPUTERNAME -match ('^' + [regex]::Escape($Config.ComputerPrefix))) {
-    Add-Check 'Système' 'Nom du poste conforme' 'OK' $env:COMPUTERNAME
+    Add-Check 'Système' 'Nom du poste conforme' 'OK' "Préfixe configuré respecté : $env:COMPUTERNAME"
 } else {
     Add-Check 'Système' 'Nom du poste conforme' 'ECHEC' ("{0} ne respecte pas le motif « {1} »" -f $env:COMPUTERNAME, $Config.ComputerPrefix)
 }
@@ -151,7 +207,8 @@ try {
     $enrollments = @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Enrollments' -ErrorAction Stop)
     $mdm = $false
     foreach ($enrollment in $enrollments) {
-        $p = Get-ItemProperty $enrollment.PSPath -ErrorAction Stop
+        $p = Get-ItemProperty -LiteralPath $enrollment.PSPath -ErrorAction Stop
+        if ($null -eq $p) { throw 'Lecture vide pour une clé énumérée' }
         if ($p.ProviderID -eq 'MS DM Server') { $mdm = $true }
     }
     if ($mdm) { Add-Check 'Identité' 'Inscrit dans Intune (MDM)' 'OK' 'Inscription « MS DM Server » présente' }
@@ -159,95 +216,88 @@ try {
 } catch { Add-Check 'Identité' 'Inscrit dans Intune (MDM)' 'A VERIFIER' 'Lecture des inscriptions impossible' }
 
 # --- 5. Compte admin local -------------------------------------------------
+$adminLabel = "Compte local « $($Config.AdminLocal) »"
 try {
-    $u = Get-LocalUser -Name $Config.AdminLocal -ErrorAction Stop
-    $grp = Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop
-    $estAdmin = @($grp | Where-Object { $_.SID -eq $u.SID }).Count -gt 0
-    if ($u.Enabled -and $estAdmin) { Add-Check 'Identité' ("Compte local « {0} »" -f $Config.AdminLocal) 'OK' 'Présent, actif, membre Administrateurs' }
-    elseif (-not $u.Enabled) { Add-Check 'Identité' ("Compte local « {0} »" -f $Config.AdminLocal) 'ECHEC' 'Compte désactivé' }
-    else { Add-Check 'Identité' ("Compte local « {0} »" -f $Config.AdminLocal) 'ECHEC' 'Compte non membre Administrateurs' }
-} catch { Add-Check 'Identité' ("Compte local « {0} »" -f $Config.AdminLocal) 'A VERIFIER' 'Compte ou appartenance admin non vérifiable' }
+    # -Name accepte les jokers; comparer les noms littéralement plutôt que lui passer la configuration.
+    $users = @(Get-LocalUser -ErrorAction Stop)
+    if (@($users | Where-Object { [string]::IsNullOrWhiteSpace($_.Name) }).Count) { throw 'Inventaire local incomplet' }
+    $matchingUsers = @($users | Where-Object { $_.Name -eq $Config.AdminLocal })
+    if ($matchingUsers.Count -eq 0) { Add-Check 'Identité' $adminLabel 'ECHEC' 'Compte absent de la liste des comptes locaux' }
+    elseif ($matchingUsers.Count -ne 1 -or $matchingUsers[0].Enabled -isnot [bool] -or -not $matchingUsers[0].SID) { throw 'Compte local illisible' }
+    elseif (-not $matchingUsers[0].Enabled) { Add-Check 'Identité' $adminLabel 'ECHEC' 'Compte désactivé' }
+    else {
+        $grp = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop)
+        if (@($grp | Where-Object { $_.SID -eq $matchingUsers[0].SID }).Count) { Add-Check 'Identité' $adminLabel 'OK' 'Présent, actif, membre direct du groupe Administrateurs' }
+        elseif (@($grp | Where-Object { -not $_.SID }).Count) { throw 'Membres du groupe illisibles' }
+        else { Add-Check 'Identité' $adminLabel 'ECHEC' 'Compte non membre direct du groupe Administrateurs' }
+    }
+} catch { Add-Check 'Identité' $adminLabel 'A VERIFIER' 'Inventaire des comptes ou du groupe Administrateurs illisible (droits ou module indisponible)' }
 
 # --- 6. Windows Update ------------------------------------------------------
 try {
     Write-Host "  (recherche de mises à jour en attente — peut prendre 1 à 2 minutes...)" -ForegroundColor DarkGray
     $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
-    $pend = $searcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0").Updates
+    $searcher.CanAutomaticallyUpgradeService = $false # Option de recherche WUA, pas une stratégie système.
+    $search = $searcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0")
+    if ($search.ResultCode -ne 2) { throw 'Recherche Windows Update non aboutie (résultat possiblement incomplet)' }
+    $pend = $search.Updates
     if ($null -eq $pend -or $null -eq $pend.PSObject.Properties['Count']) { throw 'Inventaire Windows Update absent' }
     $pendingCount = $pend.Count
     if ($null -eq $pendingCount -or $pendingCount -isnot [int] -or $pendingCount -lt 0) { throw 'Nombre de mises à jour illisible' }
-    if ($pendingCount -eq 0) { Add-Check 'Mises à jour' 'Windows Update à jour' 'OK' 'Aucune mise à jour logicielle en attente' }
-    else {
+    if ($pendingCount -gt 0) {
         $noms = ($pend | Select-Object -First 3 | ForEach-Object { $_.Title }) -join ' ; '
         Add-Check 'Mises à jour' 'Windows Update à jour' 'ECHEC' ("{0} en attente : {1}..." -f $pendingCount, $noms)
+    } else {
+        $reboot = (New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired
+        if ($reboot -isnot [bool]) { throw 'Indicateur de redémarrage illisible' }
+        if ($reboot) { Add-Check 'Mises à jour' 'Windows Update à jour' 'ECHEC' 'Redémarrage requis pour terminer des mises à jour' }
+        else { Add-Check 'Mises à jour' 'Windows Update à jour' 'OK' 'Aucune mise à jour logicielle non masquée en attente selon la source Windows Update configurée; aucun redémarrage demandé par WUA' }
     }
-} catch { Add-Check 'Mises à jour' 'Windows Update à jour' 'A VERIFIER' 'Recherche impossible (service WU ?)' }
+} catch { Add-Check 'Mises à jour' 'Windows Update à jour' 'A VERIFIER' 'Recherche Windows Update ou état de redémarrage indisponible ou incomplet' }
 
 # --- 7. Applications requises ----------------------------------------------
-$cles = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-          'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
-          'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
-$inventoryAvailable = $true
-try {
-    $installees = @()
-    foreach ($k in $cles) {
-        if (Test-Path -Path $k) {
-            foreach ($entry in @(Get-ChildItem $k -ErrorAction Stop)) {
-                $installees += @(Get-ItemProperty $entry.PSPath -ErrorAction Stop)
-            }
-        }
-    }
-    $appx = @(Get-AppxPackage -ErrorAction Stop)
-} catch { $inventoryAvailable = $false }
+${APP_PROBES}
 $seenApps = @{} # Hashtable keys compare case-insensitively in Windows PowerShell 5.1 and PS 7.
 foreach ($configuredApp in $Config.Apps) {
     $app = [regex]::Replace(([string]$configuredApp).Trim(), '\s+', ' ')
     if (-not $app -or $seenApps.ContainsKey($app)) { continue }
     $seenApps[$app] = $true
-    if (-not $inventoryAvailable) {
-        Add-Check 'Applications' $app 'A VERIFIER' 'Inventaire applicatif indisponible ou incomplet'
-        continue
+    if ($script:CoveredApps -contains $app) { continue }
+    # Noms complets approuvés uniquement : les composants auxiliaires ne prouvent pas l'installation.
+    $aliases = switch ($app) {
+        'Microsoft 365 / Office' { @('Microsoft 365 Apps for enterprise', 'Microsoft 365 Apps for business', 'Microsoft Office Professional Plus 2019', 'Microsoft Office Professional Plus 2021', 'Microsoft Office LTSC Professional Plus 2021', 'Microsoft Office Standard 2019', 'Microsoft Office Standard 2021', 'Microsoft Office LTSC Standard 2021', 'Microsoft Office Home and Business 2019', 'Microsoft Office Home and Business 2021', 'Microsoft Office Home and Student 2019', 'Microsoft Office Home and Student 2021') }
+        'Adobe Acrobat' { @('Adobe Acrobat', 'Adobe Acrobat (64-bit)') } # Not paid Acrobat entitlement.
+        default { @($app) }
     }
-    try {
-        # Noms complets approuvés uniquement : les composants auxiliaires ne prouvent pas l'installation.
-        $aliases = switch ($app) {
-            'Microsoft 365 / Office' { @('Microsoft 365 Apps for enterprise', 'Microsoft 365 Apps for business', 'Microsoft Office Professional Plus 2019', 'Microsoft Office Professional Plus 2021', 'Microsoft Office LTSC Professional Plus 2021', 'Microsoft Office Standard 2019', 'Microsoft Office Standard 2021', 'Microsoft Office LTSC Standard 2021', 'Microsoft Office Home and Business 2019', 'Microsoft Office Home and Business 2021', 'Microsoft Office Home and Student 2019', 'Microsoft Office Home and Student 2021') }
-            'Adobe Acrobat' { @('Adobe Acrobat', 'Adobe Acrobat (64-bit)') } # PDF reader capability, not paid Acrobat entitlement.
-            default { @($app) }
-        }
-        if ($app -eq 'Microsoft 365 / Office') {
-            $aliases = @($aliases | ForEach-Object { $_; "$_ - fr-ca"; "$_ - en-us"; "$_ - fr-fr" })
-        }
-        $appxAliases = if ($app -eq 'Lenovo Vantage') { @('E046963F.LenovoCompanion', 'E0469640.LenovoVantage') } else { @($app) }
-        $hit = $installees | Where-Object { $_.DisplayName -and $aliases -contains ([string]$_.DisplayName).Trim() } | Select-Object -First 1
-        $hitAppx = $appx | Where-Object { $_.Name -and $appxAliases -contains ([string]$_.Name).Trim() } | Select-Object -First 1
-        if ($hit) { Add-Check 'Applications' $app 'OK' ("{0} {1}" -f $hit.DisplayName, $hit.DisplayVersion) }
-        elseif ($hitAppx) { Add-Check 'Applications' $app 'OK' ("Application Store : {0} {1}" -f $hitAppx.Name, $hitAppx.Version) }
-        elseif ($app -eq 'Lenovo Vantage' -and (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).Manufacturer -notmatch 'Lenovo') { Add-Check 'Applications' $app 'A VERIFIER' 'Optionnelle selon le fabricant' }
-        else { Add-Check 'Applications' $app 'ECHEC' 'Non détectée' }
-    } catch { Add-Check 'Applications' $app 'A VERIFIER' 'Vérification applicative incomplète' }
+    if ($app -eq 'Microsoft 365 / Office') {
+        $aliases = @($aliases | ForEach-Object { $_; "$_ - fr-ca"; "$_ - en-us"; "$_ - fr-fr" })
+    }
+    $appxAliases = if ($app -eq 'Lenovo Vantage') { @('E046963F.LenovoCompanion', 'E0469640.LenovoVantage') } else { @($app) }
+    Test-AppEvidence $app $aliases $appxAliases
 }
 
 # --- 8. Clavier : langues ----------------------------------------------------
+$canadianFrench = $Config.Keyboards.Count -eq 1 -and $Config.Keyboards[0] -eq 'fr-CA'
+$keyboardLabel = if ($canadianFrench) { 'Clavier FR-CA uniquement' } else { 'Langues et clavier configurés' }
 try {
-    $langs = @(Get-WinUserLanguageList)
+    $langs = @(Get-WinUserLanguageList -ErrorAction Stop)
     $tags = @($langs | ForEach-Object { $_.LanguageTag })
     $inattendues = @($tags | Where-Object { $Config.Keyboards -notcontains $_ })
     $manquantes = @($Config.Keyboards | Where-Object { $tags -notcontains $_ })
-    if ($tags.Count -eq 0) { Add-Check 'Configuration' 'Clavier FR-CA uniquement' 'A VERIFIER' 'Liste des langues vide' }
+    if ($tags.Count -eq 0 -or @($tags | Where-Object { -not $_ }).Count) { Add-Check 'Configuration' $keyboardLabel 'A VERIFIER' 'Liste des langues vide ou incomplète' }
     elseif ($inattendues.Count -gt 0 -or $manquantes.Count -gt 0) {
-        Add-Check 'Configuration' 'Clavier FR-CA uniquement' 'ECHEC' ("Langues inattendues : {0} ; manquantes : {1}" -f ($inattendues -join ', '), ($manquantes -join ', '))
+        Add-Check 'Configuration' $keyboardLabel 'ECHEC' ("Langues inattendues : {0} ; manquantes : {1}" -f ($inattendues -join ', '), ($manquantes -join ', '))
     } else {
         $tips = @($langs | ForEach-Object { $_.InputMethodTips })
-        if ($tips.Count -eq 0) { Add-Check 'Configuration' 'Clavier FR-CA uniquement' 'A VERIFIER' 'Méthodes de saisie non lisibles' }
-        elseif ($Config.Keyboards.Count -eq 1 -and $Config.Keyboards[0] -eq 'fr-CA' -and @($tips | Where-Object { $_ -ne '0C0C:00001009' }).Count -eq 0) {
+        if ($tips.Count -eq 0 -or @($tips | Where-Object { -not $_ }).Count) { Add-Check 'Configuration' $keyboardLabel 'A VERIFIER' 'Méthodes de saisie non lisibles' }
+        elseif ($canadianFrench -and @($tips | Where-Object { $_ -ne '0C0C:00001009' }).Count -eq 0) {
             # Profil français (Canada), disposition Français (Canada) ; exclut notamment le clavier US.
-            Add-Check 'Configuration' 'Clavier FR-CA uniquement' 'OK' ("Langue : fr-CA ; clavier : {0}" -f ($tips -join ', '))
-        } elseif ($Config.Keyboards.Count -eq 1 -and $Config.Keyboards[0] -eq 'fr-CA') {
-            Add-Check 'Configuration' 'Clavier FR-CA uniquement' 'ECHEC' ("Claviers inattendus : {0} (attendu : 0C0C:00001009)" -f ($tips -join ', '))
-        } else { Add-Check 'Configuration' 'Clavier FR-CA uniquement' 'A VERIFIER' 'Disposition clavier à valider pour les langues configurées' }
+            Add-Check 'Configuration' $keyboardLabel 'OK' ("Langue : fr-CA ; clavier : {0}" -f ($tips -join ', '))
+        } elseif ($canadianFrench) {
+            Add-Check 'Configuration' $keyboardLabel 'ECHEC' ("Claviers inattendus : {0} (attendu : 0C0C:00001009)" -f ($tips -join ', '))
+        } else { Add-Check 'Configuration' $keyboardLabel 'A VERIFIER' ("Langues configurées présentes : {0}. Disposition de clavier attendue non définie : vérifier manuellement" -f ($tags -join ', ')) }
     }
-} catch { Add-Check 'Configuration' 'Clavier FR-CA uniquement' 'A VERIFIER' 'Lecture impossible (lancer dans la session usager)' }
+} catch { Add-Check 'Configuration' $keyboardLabel 'A VERIFIER' 'Lecture impossible (lancer dans la session usager)' }
 
 # --- 9. Applications par défaut ---------------------------------------------
 try {
@@ -266,11 +316,17 @@ try {
 
 # --- 10. Imprimante ----------------------------------------------------------
 try {
-    $virtuelles = 'OneNote|PDF|XPS|Fax|OneDrive'
-    $imp = Get-Printer -ErrorAction Stop | Where-Object { $_.Name -notmatch $virtuelles }
-    if ($Config.PrinterName) { $imp = $imp | Where-Object { $_.Name -match [regex]::Escape($Config.PrinterName) } }
-    if ($imp) { Add-Check 'Configuration' 'Imprimante installée' 'OK' (($imp | ForEach-Object { $_.Name }) -join ' ; ') }
-    else { Add-Check 'Configuration' 'Imprimante installée' 'ECHEC' 'Aucune imprimante réelle détectée' }
+    $printers = @(Get-Printer -ErrorAction Stop)
+    $virtual = '\A(?:Microsoft Print to PDF|Microsoft XPS Document Writer|Fax|OneNote(?: \(Desktop\)| for Windows 10)?|OneDrive)\z'
+    $imp = @($printers | Where-Object { $_.Name -and $_.Name -notmatch $virtual })
+    if ($Config.PrinterName) { $imp = @($imp | Where-Object { $_.Name -match [regex]::Escape($Config.PrinterName) }) }
+    if ($Config.PrinterName -and $imp.Count -gt 1) {
+        Add-Check 'Configuration' 'Imprimante installée' 'A VERIFIER' ("Plusieurs files correspondent au motif « {0} » ({1}); confirmer la file du client" -f $Config.PrinterName, $imp.Count)
+    } elseif ($imp.Count) {
+        Add-Check 'Configuration' 'Imprimante installée' 'OK' ('File présente (fonctionnement non testé) : ' + (($imp | ForEach-Object { $_.Name }) -join ' ; '))
+    } elseif (@($printers | Where-Object { -not $_.Name }).Count) { throw 'Liste des files incomplète' }
+    elseif ($Config.PrinterName) { Add-Check 'Configuration' 'Imprimante installée' 'ECHEC' "Aucune file correspondant au motif littéral « $($Config.PrinterName) »" }
+    else { Add-Check 'Configuration' 'Imprimante installée' 'ECHEC' 'Aucune file d''imprimante non virtuelle détectée' }
 } catch { Add-Check 'Configuration' 'Imprimante installée' 'A VERIFIER' 'Lecture impossible' }
 
 # --- 11. Langue d'Office -------------------------------------------------------
@@ -304,11 +360,12 @@ $Manuels = @(
 $ok     = @($Resultats | Where-Object { $_.Etat -eq 'OK' }).Count
 $echec  = @($Resultats | Where-Object { $_.Etat -eq 'ECHEC' }).Count
 $verif  = @($Resultats | Where-Object { $_.Etat -eq 'A VERIFIER' }).Count
+$manuel = @($Resultats | Where-Object { $_.Etat -eq 'MANUEL' }).Count + $Manuels.Count
 
 Write-Host ""
-Write-Host ("RÉSULTAT : {0} OK · {1} ÉCHEC · {2} À VÉRIFIER (+{3} points manuels)" -f $ok, $echec, $verif, $Manuels.Count) -ForegroundColor 'Yellow'
+Write-Host ("RÉSULTAT : {0} OK · {1} ÉCHEC · {2} À VÉRIFIER (+{3} points manuels)" -f $ok, $echec, $verif, $manuel) -ForegroundColor 'Yellow'
 
-$badge = @{ 'OK' = '#16763D|#e6f2ea|&#10004; OK'; 'ECHEC' = '#B4234A|#fbe9ee|&#10008; ÉCHEC'; 'A VERIFIER' = '#B45309|#fdf3e3|&#9888; À VÉRIFIER' }
+$badge = @{ 'OK' = '#16763D|#e6f2ea|&#10004; OK'; 'ECHEC' = '#B4234A|#fbe9ee|&#10008; ÉCHEC'; 'A VERIFIER' = '#B45309|#fdf3e3|&#9888; À VÉRIFIER'; 'MANUEL' = '#445575|#e9eef8|&#9744; MANUEL' }
 function HtmlEnc([string]$s) {
     return [System.Net.WebUtility]::HtmlEncode($s)
 }
@@ -324,9 +381,9 @@ foreach ($r in $Resultats) {
 }
 $manuelLis = ($Manuels | ForEach-Object { "<li>&#9744; $(HtmlEnc $_)</li>" }) -join ''
 $dt = Get-Date -Format 'yyyy-MM-dd HH:mm'
-$complete = $echec -eq 0 -and $verif -eq 0 -and $Manuels.Count -eq 0
+$complete = $echec -eq 0 -and $verif -eq 0 -and $manuel -eq 0
 $couleurGlobal = if ($complete) { '#16763D' } else { '#B45309' }
-$verdict = if ($complete) { 'CONFORME' } elseif ($echec -gt 0) { "NON CONFORME — $echec échec(s), $verif à vérifier et $($Manuels.Count) points manuels non validés" } else { "NON VALIDÉ — $verif à vérifier et $($Manuels.Count) points manuels non validés" }
+$verdict = if ($complete) { 'CONFORME' } elseif ($echec -gt 0) { "NON CONFORME — $echec échec(s), $verif à vérifier et $manuel points manuels non validés" } else { "NON VALIDÉ — $verif à vérifier et $manuel points manuels non validés" }
 
 $html = @"
 <!doctype html><html lang='fr-CA'><head><meta charset='utf-8'><title>Audit poste $(HtmlEnc $env:COMPUTERNAME)</title><style>
@@ -362,7 +419,7 @@ li{margin:4px 0}
 <div class='kpi' style='border-top-color:#16763D'><b style='color:#16763D'>$ok</b><span>Conformes</span></div>
 <div class='kpi' style='border-top-color:#B4234A'><b style='color:#B4234A'>$echec</b><span>Échecs</span></div>
 <div class='kpi' style='border-top-color:#B45309'><b style='color:#B45309'>$verif</b><span>À vérifier</span></div>
-<div class='kpi'><b>$($Manuels.Count)</b><span>Points manuels</span></div>
+<div class='kpi'><b>$manuel</b><span>Points manuels</span></div>
 </div>
 <div class='verdict'>$verdict</div>
 <table><tr><th>Contrôle</th><th style='width:110px'>État</th><th style='width:44%'>Détail</th></tr>$lignes</table>
@@ -402,16 +459,190 @@ Wait-AuditClose
 exit $(if ($complete) { 0 } else { 1 })
 `;
 
-// Only complete, unambiguous standard steps map to existing single-result probes.
-// Composite steps (Autopilot, licensed Adobe, shortcuts, default apps, etc.) stay manual:
-// a partial probe must never mark the entire instruction OK.
-const STANDARD_PROBES: Record<string, { title: string; block: number }> = {
+// An exact ID/title pair identifies an unchanged seeded instruction, not a keyword match.
+type StandardProbe = { title: string; block?: number; seedNote?: string; code?: string; manual?: string; coversApps?: string[] };
+const STANDARD_PROBES: Record<string, StandardProbe> = {
   'bz-1-1': { title: 'Installer / valider Windows 11 Pro', block: 1 },
+  'bz-1-2': { title: 'Renommer le poste (PC-#####)', block: 2, seedNote: 'Standard de nommage du client.' },
+  'bz-1-3': {
+    title: "Ajouter le poste dans Autopilot avec le compte de l'usager",
+    code: String.raw`try {
+    $profile = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Provisioning\Diagnostics\Autopilot' -ErrorAction Stop
+    $tenant = [guid]::Empty
+    if ($profile.IsAutopilotDisabled -eq 1) { Add-Check 'Identité' 'Profil Autopilot local' 'MANUEL' 'Profil non téléchargé ou non actif selon les traces locales' }
+    elseif ([guid]::TryParse([string]$profile.CloudAssignedTenantId, [ref]$tenant) -and $tenant -ne [guid]::Empty -and -not [string]::IsNullOrWhiteSpace($profile.CloudAssignedTenantDomain)) {
+        Add-Check 'Identité' 'Profil Autopilot local' 'OK' 'Traces locales cohérentes; aucune donnée de locataire affichée ni interrogation du service'
+        if ($profile.TenantMatched -eq 0) { Add-Check 'Identité' 'Locataire de la session OOBE' 'A VERIFIER' 'Une divergence est enregistrée dans les traces locales; vérifier le locataire actuel' }
+        elseif ($profile.TenantMatched -eq 1) { Add-Check 'Identité' 'Locataire de la session OOBE' 'OK' 'Correspondance enregistrée à l''OOBE; ne confirme pas le compte usager actuel' }
+    } else { Add-Check 'Identité' 'Profil Autopilot local' 'MANUEL' 'Pas de preuve locale suffisante; une absence de trace ne prouve pas un échec d''inscription' }
+} catch {
+    if ($_.Exception -is [System.Management.Automation.ItemNotFoundException]) { Add-Check 'Identité' 'Profil Autopilot local' 'MANUEL' 'Clé de diagnostic locale absente' }
+    else { Add-Check 'Identité' 'Profil Autopilot local' 'A VERIFIER' 'Clé de diagnostic locale illisible' }
+}`,
+    manual: 'Confirmer l’inscription, le locataire attendu et l’affectation au bon usager dans le service Autopilot.',
+  },
   'bz-1-4': { title: 'Ajouter le compte admin local bzinc', block: 5 },
   'bz-2-1': { title: 'Mises à jour Windows', block: 6 },
-  'bz-2-7': { title: "Installer l'imprimante du client", block: 10 },
+  'bz-2-2': {
+    title: 'Mises à jour des pilotes',
+    code: `try {
+    $devices = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter 'Present = TRUE' -Property Present,ConfigManagerErrorCode -ErrorAction Stop)
+    $present = @($devices | Where-Object { $_.Present -eq $true })
+    $codes = @($present | ForEach-Object { $_.ConfigManagerErrorCode })
+    $faults = @($codes | Where-Object { $_ -in @(2, 10, 18, 28, 31, 32, 37, 38, 39, 40, 48, 52) })
+    if ($faults.Count) { Add-Check 'Mises à jour' 'Périphériques présents' 'ECHEC' ("{0} problème(s) de pilote ou de démarrage de périphérique détecté(s); codes Windows : {1}" -f $faults.Count, (($faults | Sort-Object -Unique) -join ', ')) }
+    elseif (-not $present.Count -or $devices.Count -ne $present.Count -or $codes.Count -ne $present.Count -or @($codes | Where-Object { $_ -isnot [int] -and $_ -isnot [uint32] }).Count) {
+        Add-Check 'Mises à jour' 'Périphériques présents' 'A VERIFIER' 'Inventaire local vide ou incomplet'
+    } elseif (@($codes | Where-Object { $_ -ne 0 }).Count) { Add-Check 'Mises à jour' 'Périphériques présents' 'MANUEL' 'Des états non nuls sont signalés (p. ex. périphérique désactivé); confirmer leur pertinence' }
+    else { Add-Check 'Mises à jour' 'Périphériques présents' 'OK' ("Aucun problème signalé par le Gestionnaire de périphériques ({0} périphérique(s))" -f $present.Count) }
+} catch { Add-Check 'Mises à jour' 'Périphériques présents' 'A VERIFIER' 'Inventaire local des périphériques illisible' }`,
+    manual: 'Comparer les versions avec la politique ou le catalogue du fabricant; l’absence d’erreur locale ne prouve pas que les pilotes sont à jour.',
+  },
+  'bz-2-3': {
+    title: 'Installer la suite Office 365',
+    code: String.raw`Test-AppEvidence 'Office 365' @() @() 'ECHEC' '\AMicrosoft 365 Apps for (?:enterprise|business)(?: - [a-z]{2,3}-[a-z]{2,4})?\z'`,
+    manual: 'Vérifier la licence, le fonctionnement et les paramètres Office demandés (dont les polices).',
+  },
+  'bz-2-4': {
+    title: 'Installer Adobe PDF Pro si requis',
+    code: `Test-AppEvidence 'Adobe Acrobat' @('Adobe Acrobat','Adobe Acrobat (64-bit)','Adobe Acrobat Pro','Adobe Acrobat Pro DC') @() 'MANUEL'`,
+    manual: 'Confirmer si Adobe Pro est requis, puis vérifier la licence Pro et le fonctionnement. La présence d’Acrobat ne les prouve pas.',
+  },
+  'bz-2-5': {
+    title: 'Installer Chrome + raccourcis web du client',
+    code: `Test-AppEvidence 'Google Chrome' @('Google Chrome') @('Google Chrome')`,
+    manual: 'Vérifier les raccourcis web du client dans les navigateurs concernés; aucune liste de raccourcis ou de cibles n’est configurée.',
+    coversApps: ['Google Chrome'], // Same mandatory name/aliases as the configured app check.
+  },
+  'bz-2-6': {
+    title: 'Installer TeamViewer BZ et le mettre sur le bureau',
+    code: `Test-AppEvidence 'TeamViewer BZ (nom exact)' @('TeamViewer BZ') @() 'MANUEL'
+if ($script:StepEvidence[0].Etat -ne 'OK') { Test-AppEvidence 'TeamViewer' @('TeamViewer','TeamViewer Host') @() 'MANUEL' }
+Test-TeamViewerDesktop`,
+    manual: 'La présence d’un TeamViewer générique ne prouve pas la variante BZ. Confirmer le paquet, la visibilité du raccourci et sa cible sans se fier au seul nom.',
+  },
+  'bz-2-7': { title: "Installer l'imprimante du client", block: 10, seedNote: 'Souvent poussée par Autopilot; valider sur place au besoin.' },
+  'bz-2-8': {
+    title: 'Applications métier selon la demande',
+    manual: 'Vérifier la liste applicable, les licences et le fonctionnement. Les applications configurées sont contrôlées par leur nom, sans déduire les besoins métier de cette étape.',
+  },
+  'bz-3-1': {
+    title: "Configurer Outlook / Teams / OneDrive de l'usager",
+    code: `Test-AppEvidence 'Nouvel Outlook' @('Outlook for Windows') @('Microsoft.OutlookForWindows') 'MANUEL'
+Test-AppEvidence 'Microsoft Teams' @('Microsoft Teams') @('MSTeams') 'MANUEL'
+Test-AppEvidence 'Microsoft OneDrive' @('Microsoft OneDrive') @() 'MANUEL'`,
+    manual: 'Vérifier Outlook classique s’il est utilisé, la connexion au bon compte, la synchronisation et le fonctionnement dans la session de l’usager.',
+  },
+  'bz-3-2': {
+    title: 'Mettre les applications par défaut',
+    seedNote: 'PDF, courriel, navigateur.',
+    code: String.raw`Read-UserChoice 'PDF' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoice'
+$urlChoices = 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations'
+foreach ($protocol in @('http','https','mailto')) {
+    Read-UserChoice $protocol.ToUpperInvariant() "$urlChoices\$protocol\UserChoice"
+}`,
+    manual: 'Comparer les choix du profil avec les applications attendues par le client et tester les ouvertures dans la session de l’usager; une valeur de registre ne garantit pas l’association effective.',
+  },
   'bz-3-3': { title: 'Clavier : retirer les autres langues, garder FR/CA', block: 8 },
+  'bz-3-4': {
+    title: 'Épingler Office et Chrome à la barre des tâches',
+    manual: 'Vérifier les épingles visibles dans la session de l’usager; ni l’installation, ni une stratégie, ni un fichier de raccourci ne prouve l’épinglage effectif.',
+  },
+  'bz-3-5': {
+    title: "Configurer l'accès TS et les apps publiées si applicable",
+    manual: 'Confirmer si l’accès TS est requis puis vérifier les applications publiées, leur lancement et Log Off. Aucune connexion ni analyse de raccourci distant.',
+  },
+  'bz-4-1': {
+    title: 'Boîte Outlook entièrement en français',
+    code: String.raw`try {
+    $language = (Get-ItemProperty 'HKCU:\Software\Microsoft\Office\16.0\Common\LanguageResources' -ErrorAction Stop).UILanguage
+    if ($language -in @(3084,1036)) { Add-Check 'Configuration' 'Langue Office classique (profil)' 'OK' 'Langue française enregistrée dans Office' }
+    elseif ($language -is [int] -and $language -gt 0) { Add-Check 'Configuration' 'Langue Office classique (profil)' 'MANUEL' "Autre langue Office enregistrée (LCID $language); ne prouve pas la langue de la boîte" }
+    else { Add-Check 'Configuration' 'Langue Office classique (profil)' 'MANUEL' 'Aucune langue Office explicite lisible dans ce profil' }
+} catch {
+    if ($_.Exception -is [System.Management.Automation.ItemNotFoundException]) { Add-Check 'Configuration' 'Langue Office classique (profil)' 'MANUEL' 'Aucune trace locale Office dans ce profil' }
+    else { Add-Check 'Configuration' 'Langue Office classique (profil)' 'A VERIFIER' 'Paramètre Office illisible' }
+}`,
+    manual: 'Valider l’interface Outlook et la langue des dossiers de la boîte; la langue Office locale ne les valide pas.',
+  },
 };
+
+const PROCEDURE_HELPERS = String.raw`
+function Get-AuditDesktopLocations {
+    [Environment]::GetFolderPath('DesktopDirectory', 'DoNotVerify')
+    [Environment]::GetFolderPath('CommonDesktopDirectory', 'DoNotVerify')
+}
+function Test-AuditLocalFixedDrive([string]$root) {
+    return [IO.DriveInfo]::new($root).DriveType -eq [IO.DriveType]::Fixed
+}
+function Test-TeamViewerDesktop {
+    $name = 'Raccourci Bureau'
+    $incomplete = $false
+    try {
+        foreach ($path in @(Get-AuditDesktopLocations)) {
+            # Exclure UNC, lecteurs réseau et chemins atypiques avant toute lecture de fichier.
+            if ($path -notmatch '\A[A-Za-z]:\\[^/:*?"<>|\p{Cc}]+\z') { $incomplete = $true; continue }
+            $root = $path.Substring(0, 3)
+            if (-not (Test-AuditLocalFixedDrive $root)) { $incomplete = $true; continue }
+            $parts = @(($path.Substring(3).TrimEnd('\') -split '\\') | Where-Object { $_ })
+            if (@($parts | Where-Object { $_ -match '[. ]$' }).Count) { $incomplete = $true; continue }
+            try {
+                # Ne traverser aucun point de réanalyse (jonction, lien, etc.) et ne jamais ouvrir le .lnk.
+                $cursor = $root.TrimEnd('\')
+                $canRead = $true
+                foreach ($part in $parts) {
+                    $cursor += '\' + $part
+                    $directory = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
+                    if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $canRead = $false; break }
+                }
+                if (-not $canRead) { $incomplete = $true; continue }
+                $item = Get-Item -LiteralPath ($cursor + '\TeamViewer BZ.lnk') -Force -ErrorAction Stop
+                if (-not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    Add-Check 'Configuration' $name 'OK' 'Fichier local TeamViewer BZ.lnk présent; cible non inspectée'
+                    return
+                }
+                $incomplete = $true
+            } catch {
+                if ($_.Exception -isnot [System.Management.Automation.ItemNotFoundException]) { $incomplete = $true }
+            }
+        }
+    } catch { $incomplete = $true }
+    if ($incomplete) { Add-Check 'Configuration' $name 'A VERIFIER' 'Bureau non local, redirigé ou illisible; raccourci non vérifiable' }
+    else { Add-Check 'Configuration' $name 'MANUEL' 'Nom exact TeamViewer BZ.lnk non détecté sur les Bureaux locaux; un autre nom reste possible' }
+}
+function Read-UserChoice([string]$label,[string]$path) {
+    try {
+        $id = [string](Get-ItemProperty -LiteralPath $path -ErrorAction Stop).ProgId
+        if ($id -match '\A[A-Za-z0-9][A-Za-z0-9._-]{0,199}\z') {
+            Add-Check 'Configuration' $label 'OK' "Choix explicite du profil lu (ProgID $id), pas une confirmation de conformité"
+        } elseif (-not $id) { Add-Check 'Configuration' $label 'MANUEL' 'Aucun choix explicite dans le profil' }
+        else { Add-Check 'Configuration' $label 'A VERIFIER' 'Identifiant du choix non interprétable' }
+    } catch {
+        if ($_.Exception -is [System.Management.Automation.ItemNotFoundException]) { Add-Check 'Configuration' $label 'MANUEL' 'Aucun choix explicite dans le profil; un réglage système peut s''appliquer' }
+        else { Add-Check 'Configuration' $label 'A VERIFIER' 'Lecture impossible pour ce profil' }
+    }
+}
+
+function Complete-ProcedureStep([string]$section,[string]$title,[string]$manual,[string]$note,[string]$extra) {
+    $evidence = $script:StepEvidence
+    $script:StepEvidence = $null
+    $states = @($evidence | ForEach-Object { $_.Etat })
+    $state = if ($states -contains 'ECHEC') { 'ECHEC' }
+        elseif ($states -contains 'A VERIFIER') { 'A VERIFIER' }
+        elseif ($manual -or $extra -or $states -contains 'MANUEL') { 'MANUEL' }
+        elseif ($states.Count -gt 0 -and @($states | Where-Object { $_ -ne 'OK' }).Count -eq 0) { 'OK' }
+        else { 'A VERIFIER' }
+    $detail = @($evidence | ForEach-Object {
+        $label = switch ($_.Etat) { 'ECHEC' {'ÉCHEC'} 'A VERIFIER' {'À VÉRIFIER'} default {$_} }
+        '{0} [{1}] : {2}' -f $_.Nom, $label, $_.Detail
+    })
+    if ($manual) { $detail += "Validation manuelle requise : $manual" }
+    if ($extra) { $detail += "Validation manuelle de la note requise : $extra" }
+    elseif ($note) { $detail += $note }
+    if (-not $detail.Count) { $detail = @('Contrôle indisponible') }
+    Add-Check $section $title $state ($detail -join ' — ')
+}
+`;
 
 function validateProcedure(options: WorkstationAuditOptions): AuditProcedureSection[] {
   const validText = (value: unknown, max: number): value is string => typeof value === 'string' && value.length <= max && !value.includes('\u0000');
@@ -437,12 +668,13 @@ function procedureScript(options: WorkstationAuditOptions, literals: Record<stri
   const manualStart = SCRIPT_TEMPLATE.indexOf('# --- Points manuels');
   const reportStart = SCRIPT_TEMPLATE.indexOf('# ============================ RAPPORT');
   const render = (fragment: string) => fragment.replace(/__CLIENT__|__PREFIX__|__ADMIN__|__KEYBOARDS__|__PRINTER__|__APPS__/g, key => literals[key]);
-  const header = render(SCRIPT_TEMPLATE.slice(0, blocks[0].start));
+  const header = render(SCRIPT_TEMPLATE.slice(0, blocks[0].start)) + APP_PROBES + PROCEDURE_HELPERS;
   let checks = '';
   let applicable = 0;
   const mappedBlocks = new Set<number>();
+  const coveredApps = new Set<string>();
   const technicalProbe = (number: number, index: number) => {
-    const probe = render(SCRIPT_TEMPLATE.slice(blocks[index].start, blocks[index + 1]?.start ?? manualStart));
+    const probe = render(SCRIPT_TEMPLATE.slice(blocks[index].start, blocks[index + 1]?.start ?? manualStart).replace(APP_PROBES, ''));
     const missing = number === 5 ? ["[string]::IsNullOrWhiteSpace($Config.AdminLocal)", 'Compte administrateur local', 'Compte administrateur du client non défini'] :
       number === 8 ? ["@($Config.Keyboards | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -eq 0", 'Clavier attendu', 'Aucun clavier configuré'] :
       number === 10 ? ["[string]::IsNullOrWhiteSpace($Config.PrinterName)", 'Imprimante du client', "Motif de l'imprimante du client non défini"] :
@@ -454,34 +686,44 @@ function procedureScript(options: WorkstationAuditOptions, literals: Record<stri
     applicable += included.length;
     if (!included.length) {
       // A dossier section whose steps are all N/A is outside the audit scope.
-      if (section.steps.length === 0) checks += `Add-Check ${psLiteral(section.title)} 'Aucune étape définie' 'A VERIFIER' 'Section à valider manuellement'\n`;
+      if (section.steps.length === 0) checks += `Add-Check ${psLiteral(section.title)} 'Aucune étape définie' 'MANUEL' 'Section à valider manuellement'\n`;
       continue;
     }
     for (const step of included) {
-      const mapped = Object.prototype.hasOwnProperty.call(STANDARD_PROBES, step.id) ? STANDARD_PROBES[step.id] : undefined;
-      const block = mapped?.title === step.title && !(step.id === 'bz-1-4' && options.adminLocal !== 'bzinc') &&
-        !(step.id === 'bz-2-7' && !options.printerName.trim()) ? mapped.block : undefined;
+      const candidate = Object.prototype.hasOwnProperty.call(STANDARD_PROBES, step.id) ? STANDARD_PROBES[step.id] : undefined;
+      const unavailable = step.id === 'bz-1-4' && options.adminLocal.toLowerCase() !== 'bzinc' ? 'Le compte configuré ne désigne pas bzinc.' :
+        step.id === 'bz-3-3' && !(options.keyboards.length === 1 && options.keyboards[0].toLowerCase() === 'fr-ca') ? 'Le clavier configuré ne désigne pas uniquement FR/CA.' :
+        step.id === 'bz-2-7' && !options.printerName.trim() ? 'Le motif de la file du client n’est pas défini.' : '';
+      const recognized = candidate?.title === step.title;
+      const mapped = recognized && !unavailable ? candidate : undefined;
       const note = [step.note, step.commentaire || ''].filter(Boolean).join(' ; ');
-      if (block === undefined) {
-        checks += `Add-Check ${psLiteral(section.title)} ${psLiteral(step.title)} 'A VERIFIER' ${psLiteral(['Validation manuelle requise', note].filter(Boolean).join(' — '))}\n`;
+      if (!mapped) {
+        checks += `Add-Check ${psLiteral(section.title)} ${psLiteral(step.title)} 'MANUEL' ${psLiteral(['Validation manuelle requise', recognized && unavailable, note].filter(Boolean).join(' — '))}\n`;
         continue;
       }
-      const index = blocks.findIndex(item => item.number === block);
-      if (index < 0) throw new Error('Bloc de contrôle de procédure absent');
-      mappedBlocks.add(block);
-      checks += `# Contrôle standard ${step.id}\n$before = $script:Resultats.Count\n`;
-      if (note.trim()) checks += '$script:ManualStepRequiresVerification = $true\n';
-      checks += technicalProbe(block, index);
-      if (note.trim()) checks += '$script:ManualStepRequiresVerification = $false\n';
-      checks += `foreach ($row in @($script:Resultats | Select-Object -Skip $before)) {\n`;
-      checks += `    $row.Categorie = ${psLiteral(section.title)}\n    $row.Nom = ${psLiteral(step.title)}\n`;
-      checks += `    $row.Detail = (@($row.Detail, ${psLiteral(note)}) | Where-Object { $_ }) -join ' — '\n`;
-      checks += `}\n`;
-      checks += `if ($script:Resultats.Count -eq $before) { Add-Check ${psLiteral(section.title)} ${psLiteral(step.title)} 'A VERIFIER' ${psLiteral(['Contrôle indisponible', note].filter(Boolean).join(' — '))} }\n`;
+      const block = mapped.block;
+      for (const app of mapped.coversApps ?? []) coveredApps.add(app);
+      checks += `# Contrôle standard ${step.id}\n$script:StepEvidence = New-Object System.Collections.ArrayList\n`;
+      // A custom prefix still applies as a literal client prefix; it does not define a suffix.
+      const maskDefined = block === 2 && options.computerPrefix.toLowerCase() === 'pc-' && (!step.note.trim() || step.note === mapped?.seedNote);
+      const manual = block === 2 && !maskDefined ? 'Confirmer le format complet du nom auprès du client' :
+        block === 10 && step.note === mapped.seedNote ? 'Confirmer la file du client et faire le test d’impression sur place au besoin.' : mapped.manual ?? '';
+      const extra = [step.note === mapped?.seedNote ? '' : step.note, step.commentaire || ''].filter(s => s.trim()).join(' ; ');
+      if (maskDefined) checks += '$script:StandardHostMask = $true\n';
+      if (block !== undefined) {
+        const index = blocks.findIndex(item => item.number === block);
+        if (index < 0) throw new Error('Bloc de contrôle de procédure absent');
+        mappedBlocks.add(block);
+        checks += technicalProbe(block, index);
+      }
+      if (mapped.code) checks += mapped.code + '\n';
+      if (maskDefined) checks += '$script:StandardHostMask = $false\n';
+      checks += `Complete-ProcedureStep ${[section.title, step.title, manual, note, extra].map(psLiteral).join(' ')}\n`;
     }
   }
   if (!applicable) checks += "Add-Check 'Procédure' 'Aucune étape applicable' 'A VERIFIER' 'Aucune étape sélectionnée ne permet de valider le poste'\n";
   // Client settings are supplementary technical evidence, never validation of a procedure step.
+  if (coveredApps.size) checks += `$script:CoveredApps = @(${psArray([...coveredApps])})\n`;
   for (const number of [2, 5, 7, 8, 10]) {
     if (mappedBlocks.has(number)) continue;
     const index = blocks.findIndex(item => item.number === number);
@@ -496,6 +738,7 @@ function procedureScript(options: WorkstationAuditOptions, literals: Record<stri
   report = report.replace('Client : $(HtmlEnc $Config.ClientName)<br>', 'Client : $(HtmlEnc $Config.ClientName)<br>Procédure : $(HtmlEnc $ProcedureName)<br>$(if ($ProcedureSource) { "Source : $(HtmlEnc $ProcedureSource)<br>" })');
   report = report.replace('Audit de montage de poste — BZ v1 · généré automatiquement', 'Audit de montage de poste · $(HtmlEnc $ProcedureName) · généré automatiquement');
   report = report.replace('<h2>Points à valider manuellement</h2><ul>$manuelLis</ul>', '');
+  report = report.replace('<table><tr>', '<p>Une ligne est comptée une seule fois : échec démontré, sinon résultat technique à vérifier, sinon validation manuelle, sinon OK. Les résultats entre crochets concernent seulement les contrôles décrits; ils ne valident pas le reste de la ligne.</p><table><tr>');
   return header.replace('v1 — BZ.', 'procédure sélectionnée.') + `$ProcedureName = ${psLiteral(options.procedure!.name)}\n$ProcedureSource = ${psLiteral(options.procedure!.source || '')}\n\n` + checks + report;
 }
 
