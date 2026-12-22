@@ -43,7 +43,7 @@ for(const mode of ['same-account-focus','failed-me','expired-me','different-acco
   const set=async(label,value)=>{const el=dom.window.document.querySelector(`[aria-label="${label}"]`);assert.ok(el);await act(async()=>{Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype,'value').set.call(el,value);Simulate.change(el,{target:{value}});});};
   try{
    await act(async()=>root.render(React.createElement(AuthProvider,null,React.createElement(Capture))));
-   await set('Client','2');await set('Modèle','3');
+   await set('Client','2');await set('Procédure enregistrée','3');
    await act(async()=>{[...dom.window.document.querySelectorAll('button')].find(b=>b.textContent==='Télécharger la trousse d’audit (.zip)').click();await ready.promise;});
    assert.equal(downloads,0);
    if(mode==='logout')await act(async()=>auth.logout());

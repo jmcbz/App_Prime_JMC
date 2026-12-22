@@ -26,6 +26,25 @@ const exportName = (clientName: string, template: WorkstationTemplate, extension
 };
 const inputClass = 'w-full min-w-0 rounded-lg border border-white/20 bg-bz-dark p-2 text-sm text-white disabled:opacity-60';
 const buttonClass = 'rounded-lg border border-white/20 px-3 py-2 text-sm text-white disabled:opacity-50';
+const actionClass = `${buttonClass} min-h-11 font-medium hover:enabled:bg-white/10`;
+const primaryAction = `${actionClass} border-cyan-400/50 bg-cyan-400/15 hover:enabled:bg-cyan-400/25`;
+const workspaceTabs = [
+  { id: 'client', label: 'Procédures client', purpose: 'Tenir à jour les étapes de travail propres à chaque client.',
+    how: 'Choisissez un client, puis ouvrez ou créez une procédure. Enregistrez-la pour télécharger la checklist HTML ou la trousse d’audit Windows.' },
+  { id: 'templates', label: 'Gabarits globaux', purpose: 'Réutiliser des étapes communes sans repartir de zéro.',
+    how: 'Dupliquez un gabarit, vérifiez le client destinataire et adaptez la copie avant de l’enregistrer. Le gabarit d’origine ne change pas.' },
+  { id: 'history', label: 'Historiques', purpose: 'Retrouver ce qui a été fait sur un poste lors d’une ancienne installation.',
+    how: 'Ouvrez un dossier par client pour lire ou imprimer ses étapes et commentaires. Il est en lecture seule et ne sert pas de source aux exports.' },
+] as const;
+type WorkspaceTab = typeof workspaceTabs[number]['id'];
+
+function WorkspaceGuide({ tab }: { tab: WorkspaceTab }) {
+  const guide = workspaceTabs.find(item => item.id === tab)!;
+  return <dl className="print:hidden mb-4 grid gap-x-6 gap-y-2 rounded-lg border border-white/10 bg-white/[0.03] px-4 py-3 text-sm sm:grid-cols-[1fr_2fr]">
+    <div><dt className="font-semibold text-white">À quoi ça sert</dt><dd className="text-slate-300">{guide.purpose}</dd></div>
+    <div><dt className="font-semibold text-white">Comment ça marche</dt><dd className="text-slate-300">{guide.how}</dd></div>
+  </dl>;
+}
 type Intent = {kind:'dossier';payload:Parameters<typeof createDossier>[0]} | {kind:'template';payload:Parameters<typeof createTemplate>[0]};
 const pendingKey=(id:number)=>`workstation-procedures:pending-create:${id}`;
 function readPending(id:number|null):Intent|null {
@@ -40,7 +59,8 @@ const mergeById=<T extends {id:number}>(old:T[],incoming:T[])=>[...old,...incomi
 const sameTemplate=(selected:WorkstationTemplate,fresh:WorkstationTemplate)=>
   selected.id===fresh.id && selected.version===fresh.version && selected.name===fresh.name && selected.clientId===fresh.clientId &&
   JSON.stringify(selected.sections)===JSON.stringify(fresh.sections);
-type Recovery = { creation: typeof blank; draft: WorkstationDossier | null; model: WorkstationTemplate | null; dirty: boolean; modelDirty: boolean; duplicating: boolean; modelRequestKey: string | null };
+type ModelWorkspace = Exclude<WorkspaceTab, 'history'>;
+type Recovery = { creation: typeof blank; draft: WorkstationDossier | null; model: WorkstationTemplate | null; dirty: boolean; modelDirty: boolean; duplicating: boolean; modelRequestKey: string | null; modelWorkspace: ModelWorkspace };
 const recovery = new WeakMap<Window, { userId: number | null; snapshot: Recovery | null }>();
 
 export default function WorkstationProcedures() {
@@ -80,6 +100,9 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
   const [clients, setClients] = useState<ClientPrime[]>([]);
   const [templates, setTemplates] = useState<WorkstationTemplate[]>([]);
   const [dossiers, setDossiers] = useState<WorkstationDossier[]>([]);
+  const [catalogueLoaded, setCatalogueLoaded] = useState(false);
+  const [catalogueFailed, setCatalogueFailed] = useState(false);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [templateBefore,setTemplateBefore]=useState<number|null>(null);
   const [dossierBefore,setDossierBefore]=useState<number|null>(null);
   const [pending,setPending]=useState<Intent|null>(()=>{try{return readPending(userId);}catch{return null;}});
@@ -88,11 +111,28 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
   const [model, setModel] = useState<WorkstationTemplate | null>(restored.current?.model ?? null);
   const [modelRequestKey, setModelRequestKey] = useState<string|null>(restored.current?.modelRequestKey ?? null);
   const [creation, setCreation] = useState(restored.current?.creation ?? { ...blank });
+  const [modelWorkspace, setModelWorkspace] = useState<ModelWorkspace>(restored.current?.modelWorkspace ?? 'client');
+  const [tab, setTab] = useState<WorkspaceTab>(modelWorkspace);
+  const [reveal, setReveal] = useState<'editor' | 'history' | 'client' | null>(null);
+  const editorHeading = useRef<HTMLHeadingElement>(null);
+  const historyHeading = useRef<HTMLHeadingElement>(null);
+  const clientPicker = useRef<HTMLSelectElement>(null);
+  useEffect(() => {
+    if (!reveal || !auth.verified || auth.loading) return;
+    const target = (reveal === 'editor' ? editorHeading : reveal === 'history' ? historyHeading : clientPicker).current;
+    if (target?.closest('[hidden]')) { setReveal(null); return; }
+    if (target) {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView?.({ block: reveal !== 'client' && window.innerWidth < 640 ? 'start' : 'nearest' });
+      setReveal(null);
+    }
+  }, [reveal, tab, auth.verified, auth.loading]);
   const creationDirty = false; // Client/procedure selection is not an unsaved record.
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [accessDenied, setAccessDenied] = useState(false);
   const [scriptConfirmed, setScriptConfirmed] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(false);
   const denyAccess = () => {exportIdentity.current?.abort();setAccessDenied(true);};
   const [busy, setBusy] = useState(false);
   const dirty = false; // Historical dossiers are consultation-only.
@@ -112,16 +152,16 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
   useEffect(() => {
     const entry = recovery.get(window);
     if (entry?.userId === userId) entry.snapshot = dirty || modelDirty || creationDirty
-      ? { draft, model, creation, dirty, modelDirty, duplicating, modelRequestKey } : null;
-  }, [userId, draft, model, creation, dirty, modelDirty, creationDirty, duplicating, modelRequestKey]);
+      ? { draft, model, creation, dirty, modelDirty, duplicating, modelRequestKey, modelWorkspace } : null;
+  }, [userId, draft, model, creation, dirty, modelDirty, duplicating, modelRequestKey, modelWorkspace]);
 
   useEffect(() => {
     let active = true;
     const failed=(e:unknown)=>{if(active){if(e instanceof ProcedureApiError && [401,403].includes(e.status))denyAccess();setError(message(e));}};
     void listWorkstationClients().then(c=>{if(active)setClients(c);}).catch(failed);
-    void listTemplates().then(t=>{if(active){setTemplates(items=>mergeById(items,t.items));setTemplateBefore(t.nextBefore);}}).catch(failed);
+    void listTemplates().then(t=>{if(active){setTemplates(items=>mergeById(items,t.items));setTemplateBefore(t.nextBefore);setCatalogueLoaded(true);}}).catch(e=>{if(active)setCatalogueFailed(true);failed(e);});
     void getStandardTemplate().then(standard=>{if(active)setTemplates(items=>mergeById(items,[standard]));}).catch(failed);
-    void listDossiers().then(d=>{if(active){setDossiers(items=>mergeById(d.items,items).filter(d=>!deletedHistory.current.has(d.id)));setDossierBefore(d.nextBefore);}}).catch(failed);
+    void listDossiers().then(d=>{if(active){setDossiers(items=>mergeById(d.items,items).filter(d=>!deletedHistory.current.has(d.id)));setDossierBefore(d.nextBefore);setHistoryLoaded(true);}}).catch(failed);
     return () => { active = false; requestId.current++; };
   }, []);
   useEffect(() => {
@@ -134,8 +174,8 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
       if (!active) return;
       if (page.hasMore && page.nextBefore !== null && page.nextBefore >= templateBefore) throw Error('Curseur invalide');
       setTemplates(items => mergeById(items, page.items));
-      setTemplateBefore(page.nextBefore);
-    }).catch(e => { if (active) { if (e instanceof ProcedureApiError && [401,403].includes(e.status)) denyAccess(); setError(message(e)); } });
+      setTemplateBefore(page.nextBefore);setCatalogueFailed(false);
+    }).catch(e => { if (active) { setCatalogueFailed(true); if (e instanceof ProcedureApiError && [401,403].includes(e.status)) denyAccess(); setError(message(e)); } });
     return () => { active = false; };
   }, [creation.clientId, templateBefore]);
   useEffect(() => {
@@ -209,8 +249,8 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
         // Rebase newer edits of this exact creation onto its saved identity.
         // A different editor has no receipt link and must never be replaced.
         const rebased={...copy(current.model!),id:saved.id,version:saved.version,clientId:saved.clientId};
-        setModel(rebased);setModelDirty(!sameTemplate(rebased,saved));setModelRequestKey(null);setDuplicating(false);editorRevision.current++;if(saved.clientId!==null)selectSaved(saved);
-      }else if(canSelect){setModel(copy(saved));setModelDirty(false);setModelRequestKey(null);setDuplicating(false);editorRevision.current++;if(saved.clientId!==null)selectSaved(saved);}
+        setModel(rebased);setModelDirty(!sameTemplate(rebased,saved));setModelRequestKey(null);setDuplicating(false);editorRevision.current++;showSavedWorkspace(saved);
+      }else if(canSelect){setModel(copy(saved));setModelDirty(false);setModelRequestKey(null);setDuplicating(false);editorRevision.current++;showSavedWorkspace(saved);}
       setNotice(saveNotice(saved));
     }
     setPending(null);
@@ -256,16 +296,16 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
   const loadMore=(kind:'template'|'dossier')=>{const before=kind==='template'?templateBefore:dossierBefore;if(!before)return;
     void run(async()=>{const result=kind==='template'?await listTemplates(before):await listDossiers(before);
       if(result.hasMore&&result.nextBefore!==null&&result.nextBefore>=before)throw Error('Curseur invalide');
-      if(kind==='template'){setTemplates(items=>mergeById(items,result.items as WorkstationTemplate[]));setTemplateBefore(result.nextBefore);}
+      if(kind==='template'){setTemplates(items=>mergeById(items,result.items as WorkstationTemplate[]));setTemplateBefore(result.nextBefore);setCatalogueFailed(false);}
       else {setDossiers(items=>mergeById(items,result.items as WorkstationDossier[]).filter(d=>!deletedHistory.current.has(d.id)));setDossierBefore(result.nextBefore);}
     });
   };
-  const openDossier = (id: number) => {
+  const openDossier = (id: number, fromLink = false) => {
     const signal=exportIdentity.current?.signal;
     if (locked.current || pending || !signal || signal.aborted || !userId) return;
     const token = ++historyRequest.current;
     setError('');
-    void run(async () => { const item = await getDossier(id); if (item.id !== id) throw Error('Dossier reçu différent'); if (token !== historyRequest.current || deletedHistory.current.has(id) || signal.aborted) return; setDraft(copy(item));
+    void run(async () => { const item = await getDossier(id); if (item.id !== id) throw Error('Dossier reçu différent'); if (token !== historyRequest.current || deletedHistory.current.has(id) || signal.aborted) return; setDraft(copy(item)); if (fromLink) setTab('history'); setReveal('history');
       void recordToolOpen('workstation',id,userId,signal).catch(e=>{if(!signal.aborted && token===historyRequest.current)setError(`Dossier ouvert; activité non enregistrée : ${message(e)}`);}); });
   };
   const removeHistory = (item: WorkstationDossier) => {
@@ -290,12 +330,21 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
   const saveNotice = (saved: WorkstationTemplate) => saved.clientId === null
     ? 'Gabarit global sauvegardé. Les procédures client existantes restent inchangées.'
     : `Procédure enregistrée pour ${clients.find(c => c.id === saved.clientId)?.nom ?? `le client #${saved.clientId}`}. Les historiques restent inchangés.`;
+  const openModel = (next: WorkstationTemplate, workspace: ModelWorkspace, asCopy = false) => {
+    clearSelectionFeedback(); requestId.current++; editorRevision.current++; setModelRequestKey(null);
+    setModel(next); setDuplicating(asCopy); setModelDirty(!next.id);
+    setModelWorkspace(workspace); setTab(workspace); setReveal('editor');
+  };
+  const showSavedWorkspace = (saved: WorkstationTemplate) => {
+    const workspace = saved.clientId === null ? 'templates' : 'client';
+    if (saved.clientId !== null) selectSaved(saved);
+    setModelWorkspace(workspace);
+    setTab(current => current === modelWorkspace ? workspace : current);
+  };
   const prepareClientCopy = (source: WorkstationTemplate) => {
     if (!confirmLeave()) return;
-    clearSelectionFeedback(); requestId.current++; editorRevision.current++; setModelRequestKey(null);
     const recipient = clients.find(c => String(c.id) === creation.clientId);
-    setModel({ ...copy(source), id: 0, clientId: recipient?.id ?? null, version: 0 });
-    setDuplicating(true); setModelDirty(true);
+    openModel({ ...copy(source), id: 0, clientId: recipient?.id ?? null, version: 0 }, 'client', true);
   };
   const saveModel = () => { if (!model) return; void run(async () => {
     if ((duplicating || model.clientId !== null || !isAdmin) && !clients.some(c => c.id === model.clientId)) throw Error('Choisissez explicitement un client destinataire avant d’enregistrer.');
@@ -304,7 +353,7 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
     if(!sameTemplate({...model,version:saved.version},saved))throw Error('Procédure sauvegardée différente : rechargez avant export.');
     setTemplates(items => [...items.filter(i => i.id !== saved.id), saved]); setModel(copy(saved)); setModelDirty(false); setDuplicating(false); if(saved.clientId!==null)selectSaved(saved); setNotice(saveNotice(saved));
   }); };
-  const resetScript = () => { setScriptConfirmed(false);scriptRevision.current++;setScript({prefix:DEFAULT_WORKSTATION_AUDIT_OPTIONS.computerPrefix,admin:DEFAULT_WORKSTATION_AUDIT_OPTIONS.adminLocal,keyboard:DEFAULT_WORKSTATION_AUDIT_OPTIONS.keyboards.join(', '),printer:DEFAULT_WORKSTATION_AUDIT_OPTIONS.printerName,apps:DEFAULT_WORKSTATION_AUDIT_OPTIONS.apps.join('\n')}); };
+  const resetScript = () => { setAuditOpen(false);setScriptConfirmed(false);scriptRevision.current++;setScript({prefix:DEFAULT_WORKSTATION_AUDIT_OPTIONS.computerPrefix,admin:DEFAULT_WORKSTATION_AUDIT_OPTIONS.adminLocal,keyboard:DEFAULT_WORKSTATION_AUDIT_OPTIONS.keyboards.join(', '),printer:DEFAULT_WORKSTATION_AUDIT_OPTIONS.printerName,apps:DEFAULT_WORKSTATION_AUDIT_OPTIONS.apps.join('\n')}); };
   const clearSelectionFeedback = () => { setNotice(''); setError(''); };
   const selectSaved = (saved: WorkstationTemplate) => {
     clearSelectionFeedback();
@@ -319,11 +368,14 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
     setCreation({...blank,clientId:id});setModelRequestKey(null);setModel(null);setModelDirty(false);setDuplicating(false);
   };
   const chooseProcedure = (id:string) => {
-    if(!confirmLeave())return;
+    if(!confirmLeave())return false;
     clearSelectionFeedback();
     const saved=templates.find(t=>String(t.id)===id && t.clientId!==null && String(t.clientId)===creation.clientId);
     requestId.current++;creationRevision.current++;editorRevision.current++;
+    if (id !== creation.templateId) setAuditOpen(false);
     setCreation({...creation,templateId:saved?String(saved.id):''});setModelRequestKey(null);setModel(saved?copy(saved):null);setModelDirty(false);setDuplicating(false);
+    if (saved) setModelWorkspace('client');
+    return !!saved;
   };
   const clientTemplates = templates.filter(t => t.clientId !== null && String(t.clientId) === creation.clientId);
   const progress = draft ? draft.sections.flatMap(s => s.steps).reduce((v, step) => ({ done: v.done + Number(step.etat === 'fait'), total: v.total + Number(step.etat !== 'na') }), { done: 0, total: 0 }) : null;
@@ -390,8 +442,54 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
       setNotice(`Procédure HTML générée pour ${clientName}. Vérifiez les téléchargements de votre navigateur.`);
     });
   };
+  const selectedClient = clients.find(c => String(c.id) === creation.clientId);
+  const selectedProcedure = clientTemplates.find(t => String(t.id) === creation.templateId);
+  const clientDraft = modelWorkspace === 'client' && model?.id === 0;
+  const globalTemplates = templates.filter(t => t.clientId === null);
+  const showTab = (next: WorkspaceTab) => { setReveal(null); setTab(next); };
+  const outputs = selectedClient && selectedProcedure && !clientDraft && <section aria-label="Exports de la procédure enregistrée" className="mb-4 rounded-lg border border-white/10 bg-bz-dark/60 p-3">
+    <p className="text-sm font-semibold text-white">Utiliser la procédure enregistrée</p>
+    <p className="mb-3 break-words text-sm text-slate-300">{selectedClient.nom} · {selectedProcedure.name}</p>
+    {(modelDirty || pending || pendingInvalid) && <p className="mb-2 text-sm text-amber-200">Enregistrez ou quittez le brouillon, ou vérifiez la création en attente, avant de télécharger.</p>}
+    <div className="flex flex-wrap gap-2">
+      <button className={actionClass} disabled={busy} onClick={downloadHtml}>Télécharger la procédure HTML</button>
+      <button className={actionClass} aria-expanded={auditOpen} aria-controls="workstation-audit" onClick={() => setAuditOpen(open => !open)}>Audit Windows (.zip)</button>
+    </div>
+    <p className="mt-2 text-xs leading-relaxed text-slate-300">Le fichier HTML est une checklist cochable hors ligne, sans synchronisation. Utilisez « Imprimer / Enregistrer en PDF » pour conserver vos coches.</p>
+    <div id="workstation-audit" hidden={!auditOpen} className="mt-3 border-t border-white/10 pt-3">
+      <h3 className="text-sm font-semibold text-white">Paramètres de l’audit Windows</h3>
+      <p className="my-2 text-sm text-slate-300">L’audit vérifie le poste sans l’installer ni le configurer. Les tâches manuelles restent à vérifier.</p>
+      <p className="mb-3 text-sm text-slate-300">{scriptConfirmed ? `Paramètres confirmés pour ${clients.find(c=>String(c.id)===creation.clientId)?.nom}.` : "Les paramètres préremplis sont ceux de BZ : confirmez le préfixe, le compte, le clavier, l’imprimante et les applications pour ce client avant de télécharger."} Les étapes non automatisables resteront à vérifier.</p><button className={`${actionClass} mb-3`} disabled={busy || !creation.clientId} onClick={()=>setScriptConfirmed(true)}>Confirmer les paramètres pour {clients.find(c=>String(c.id)===creation.clientId)?.nom ?? 'le client à choisir'}</button>
+      <div className="grid gap-3 sm:grid-cols-2">{(['prefix','admin','keyboard','printer','apps'] as const).map(key => <label className="text-sm text-slate-300" key={key}>{{prefix:'Préfixe du client',admin:'Compte administrateur',keyboard:'Clavier attendu',printer:'Motif de l’imprimante (ex. TOSHIBA; vide = à vérifier)',apps:'Applications attendues (une par ligne)'}[key]}{key === 'apps' ? <textarea aria-label="Applications attendues" className={inputClass} value={script[key]} onChange={e => updateScript(key, e.target.value)} /> : <input aria-label={{prefix:'Préfixe du client',admin:'Compte administrateur',keyboard:'Clavier attendu',printer:'Motif de l’imprimante',apps:''}[key]} className={inputClass} value={script[key]} onChange={e => updateScript(key, e.target.value)} />}</label>)}</div>
+      <p className="mt-3 text-sm text-slate-300">La trousse ZIP contient le PS1 et son lanceur CMD. Extrayez les deux fichiers dans le même dossier sans les renommer, puis double-cliquez sur le CMD. Le rapport HTML sera créé à l’exécution; le lanceur garde la fenêtre ouverte pour lire le résultat.</p>
+      <button className={`${primaryAction} mt-3`} disabled={busy} onClick={downloadScript}>Télécharger la trousse d’audit (.zip)</button>
+    </div>
+  </section>;
+  const editor = model && <Card className="mt-4 print:hidden"><fieldset disabled={busy} className="min-w-0"><h2 ref={editorHeading} tabIndex={-1} className="mb-2 scroll-mt-20 text-lg font-semibold text-white">{model.clientId !== null || duplicating ? 'Éditeur de procédure client' : 'Éditeur de gabarit global'}</h2>
+      {modelDirty && <p className="mb-2 text-sm text-amber-200">Modifications non enregistrées</p>}
+      {modelWorkspace === 'client' && model.id > 0 && outputs}
+      <p className="mb-3 text-sm text-slate-300">{model.clientId !== null ? `Destinataire : ${clients.find(c=>c.id===model.clientId)?.nom ?? `client #${model.clientId}`}. Vérifiez le contenu avant d’enregistrer.` : duplicating ? 'Choisissez explicitement un client destinataire. Aucune copie ne sera enregistrée sans ce choix.' : 'Gabarit global : pour un client, préparez une copie puis vérifiez son destinataire et son contenu.'} {duplicating && 'Brouillon client : le gabarit global reste inchangé.'}</p>
+      {model.clientId === null && !duplicating && <button className={`${actionClass} mb-3`} disabled={busy || !!pending || pendingInvalid} onClick={()=>prepareClientCopy(model)}>Préparer une copie client</button>}
+      <div className="grid gap-3 sm:grid-cols-2"><label className="text-sm text-slate-300">{model.clientId !== null || duplicating ? 'Nom de la procédure' : 'Nom du gabarit global'}<input aria-label="Nom du modèle" className={inputClass} value={model.name} onChange={e => mutateModel(t => { t.name = e.target.value; })} /></label>
+      {!model.id && <label className="text-sm text-slate-300">{isAdmin && !duplicating ? 'Portée' : 'Client destinataire'}<select aria-label="Client du modèle" disabled={!!pending && modelRequestKey===pending.payload.requestKey} className={inputClass} value={model.clientId ?? ''} onChange={e => mutateModel(t => { t.clientId = e.target.value ? Number(e.target.value) : null; })}>{duplicating && <option value="">Choisir un client</option>}{isAdmin && !duplicating && <option value="">Global</option>}{clients.map(c => <option key={c.id} value={c.id}>{c.nom}</option>)}</select></label>}</div>
+      {model.sections.map((section, i) => <div key={i} className="mt-4 rounded-lg border border-white/10 p-3"><div className="flex gap-2"><input aria-label={`Titre de section ${i + 1}`} className={inputClass} placeholder="Titre de section" value={section.title} onChange={e => mutateModel(t => { t.sections[i].title = e.target.value; })} /><button className={buttonClass} onClick={() => mutateModel(t => { t.sections.splice(i, 1); })}>Retirer la section {i + 1}</button></div>
+        {section.steps.map((step, j) => <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]" key={step.id}><input aria-label={`Titre étape ${i + 1}.${j + 1}`} className={inputClass} placeholder="Étape" value={step.title} onChange={e => mutateModel(t => { t.sections[i].steps[j].title = e.target.value; })} /><input aria-label={`Note étape ${i + 1}.${j + 1}`} className={inputClass} placeholder="Note" value={step.note} onChange={e => mutateModel(t => { t.sections[i].steps[j].note = e.target.value; })} /><button className={buttonClass} onClick={() => mutateModel(t => { t.sections[i].steps.splice(j, 1); })}>Retirer l’étape</button></div>)}
+        <button className={`${buttonClass} mt-2`} onClick={() => mutateModel(t => { t.sections[i].steps.push({ id: crypto.randomUUID(), title: '', note: '' }); })}>Ajouter une étape {i + 1}</button></div>)}
+      <div className="mt-4 flex flex-wrap gap-2"><button className={buttonClass} onClick={() => mutateModel(t => { t.sections.push(newSection()); })}>Ajouter une section</button><button className={primaryAction} disabled={busy || (!model.id&&(!!pending||pendingInvalid)) || ((duplicating || !isAdmin) && !model.clientId) || !model.name.trim() || !model.sections.length || model.sections.some(s => !s.title.trim() || !s.steps.length || s.steps.some(step => !step.title.trim()))} onClick={saveModel}>{model.clientId !== null || duplicating ? 'Enregistrer pour ce client' : 'Sauvegarder le gabarit global'}</button>
+        {model.id > 0 && modelDirty && <button className={actionClass} onClick={() => {
+          const saved = templates.find(t => t.id === model.id);
+          if (saved && confirmLeave()) openModel(copy(saved), modelWorkspace);
+        }}>Annuler les modifications</button>}
+        {modelWorkspace === 'client' && !model.id && <button className={actionClass} onClick={() => {
+          if (!confirmLeave()) return;
+          clearSelectionFeedback(); requestId.current++; editorRevision.current++;
+          setModelRequestKey(null); setModel(selectedProcedure ? copy(selectedProcedure) : null); setModelDirty(false); setDuplicating(false);
+          setReveal('client');
+        }}>Quitter le brouillon</button>}
+      </div>
+    </fieldset></Card>;
   if(accessDenied || !auth.verified || auth.loading || auth.user?.id!==userId)return <Page><p role="alert">Accès refusé ou session à vérifier. Rechargez après vérification de vos droits.</p></Page>;
-  return <Page><DossierDeepLink ready={auth.verified && !auth.loading && !busy && !pending && templates.length>0} onOpen={openDossier} onError={setError}/>
+  return <Page><DossierDeepLink ready={auth.verified && !auth.loading && !busy && !pending && templates.length>0} onOpen={id => openDossier(id, true)} onError={setError}/>
     <style data-workstation-print>{`@media print {
       .min-h-screen { min-height: 0 !important; }
       #primary-navigation, header { display: none !important; }
@@ -403,47 +501,94 @@ function WorkstationEditor({ userId, isAdmin }: { userId: number | null; isAdmin
       .workstation-print-answer { display: block !important; color: #000 !important; white-space: pre-wrap; overflow-wrap: anywhere; }
     }`}</style>
     <PageHeader titre="Procédures par client" sousTitre="Procédures générales, gabarits réutilisables et historiques" />
-    {error && <p role="alert" className="mb-4 rounded-lg border border-red-500 p-3 text-red-300">{error}</p>}
-    {notice && <p role="status" className="mb-4 text-green-300">{notice}</p>}
+    {error && <p role="alert" className="mb-4 rounded-lg border border-red-500 p-3 text-red-300 print:hidden">{error}</p>}
+    {notice && <p role="status" className="mb-4 text-green-300 print:hidden">{notice}</p>}
     {(pending||pendingInvalid)&&<div role="status" className="mb-4 text-amber-300">Création en attente de confirmation. Aucune nouvelle création autorisée. {pending&&<><button className={buttonClass} disabled={busy} onClick={()=>void run(async()=>{const editorAtStart=editorRevision.current,creationAtStart=creationRevision.current;finishIntent(pending,await lookupIntent(pending),editorAtStart,creationAtStart);})}>Vérifier la création</button><button className={buttonClass} disabled={busy} onClick={()=>void run(()=>executeIntent(pending,true))}>Réessayer la création {pending.kind==='dossier'?'du dossier':'du modèle'}</button></>}</div>}
-    <div className="grid gap-5 lg:grid-cols-2 print:hidden">
-      <Card><fieldset disabled={busy}><h2 className="mb-3 text-lg font-semibold text-white">Procédure générale du client</h2>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="text-sm text-slate-300">Client<select aria-label="Client" className={inputClass} value={creation.clientId} onChange={e => chooseClient(e.target.value)}><option value="">Choisir</option>{clients.map(c => <option key={c.id} value={c.id}>{c.nom}</option>)}</select></label>
-          <label className="text-sm text-slate-300">Procédure enregistrée<select aria-label="Modèle" className={inputClass} value={creation.templateId} onChange={e => chooseProcedure(e.target.value)}><option value="">Choisir une procédure</option>{clientTemplates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
-        </div><p className="mt-3 text-sm text-slate-300">Choisissez une procédure enregistrée ou créez une variante pour ce client. Aucun employé, poste, billet ou date requis.</p>
-        {creation.clientId && !clientTemplates.length && <p role="status" className="mt-2 text-sm text-amber-300">{templateBefore ? 'Recherche des procédures enregistrées dans les pages suivantes…' : 'Aucune procédure liée à ce client. Une ancienne procédure globale reste dans les gabarits : utilisez « Dupliquer pour un client » puis sauvegardez sa copie pour ce client.'}</p>}
-        <button className={`${buttonClass} mt-3`} disabled={busy || !!pending || pendingInvalid || !clients.some(c=>String(c.id)===creation.clientId)} onClick={()=>{if(!confirmLeave())return;clearSelectionFeedback();requestId.current++;editorRevision.current++;setModelRequestKey(null);setModel({id:0,clientId:Number(creation.clientId),name:'',version:0,sections:[]});setModelDirty(true);setDuplicating(false);}}>Nouvelle procédure client</button>
-        {clients.map(c=><section key={c.id} aria-label={`Procédures — ${c.nom}`} className="mt-4"><h3 className="font-semibold text-white">{c.nom}</h3>{templates.filter(t=>t.clientId===c.id).map(t=><button key={t.id} className={`${buttonClass} mt-2 w-full text-left`} onClick={()=>{if(!confirmLeave())return;selectSaved(t);editorRevision.current++;setModelRequestKey(null);setModel(copy(t));setModelDirty(false);setDuplicating(false);}}>{t.name}</button>)}</section>)}
-      </fieldset></Card>
-      <Card><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold text-white">Gabarits globaux réutilisables</h2>{isAdmin&&<button className={buttonClass} disabled={busy} onClick={()=>{if(!confirmLeave())return;clearSelectionFeedback();requestId.current++;editorRevision.current++;setModelRequestKey(null);setModel({id:0,clientId:null,name:'',version:0,sections:[]});setModelDirty(true);setDuplicating(false);}}>Nouveau modèle global</button>}</div>
-        <p className="mb-3 text-xs text-slate-400">Dupliquez un gabarit pour le client avant de produire sa procédure. Les historiques restent inchangés.</p>
-        <div className="space-y-2">{templates.filter(t=>t.clientId===null).map(t=><div key={t.id} className="flex flex-wrap gap-2">{isAdmin&&<button className={buttonClass} disabled={busy} onClick={()=>{if(!confirmLeave())return;clearSelectionFeedback();requestId.current++;editorRevision.current++;setModelRequestKey(null);setModel(copy(t));setModelDirty(false);setDuplicating(false);}}>{t.name} · Global</button>}<button className={buttonClass} disabled={busy} onClick={()=>prepareClientCopy(t)}>Dupliquer pour un client · {t.name}</button></div>)}</div>{templateBefore&&<button className={buttonClass} disabled={busy} onClick={()=>loadMore('template')}>Charger plus de modèles</button>}
-      </Card>
+    <div role="tablist" aria-label="Espace des procédures" className="mb-4 grid grid-cols-3 gap-1 rounded-lg border border-white/10 bg-bz-dark/80 p-1 print:hidden sm:flex">
+      {workspaceTabs.map(({ id, label }, index) => <button key={id} type="button" id={`workstation-tab-${id}`} role="tab"
+        aria-selected={tab === id} aria-controls={`workstation-panel-${id}`} tabIndex={tab === id ? 0 : -1}
+        aria-description={modelDirty && modelWorkspace === id ? 'Modifications non enregistrées' : undefined}
+        className={`min-h-11 rounded-md px-1.5 py-2 text-xs font-semibold sm:px-4 sm:text-sm ${tab === id ? 'bg-cyan-400/15 text-cyan-100 ring-1 ring-inset ring-cyan-400/45' : 'text-slate-300 hover:bg-white/10'}`}
+        onClick={() => showTab(id)} onKeyDown={event => {
+          const offset = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+          const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? workspaceTabs.length - 1 : offset ? (index + offset + workspaceTabs.length) % workspaceTabs.length : null;
+          if (nextIndex === null) return;
+          event.preventDefault();
+          const next = workspaceTabs[nextIndex].id;
+          showTab(next);
+          document.getElementById(`workstation-tab-${next}`)?.focus();
+        }}>{label}{modelDirty && modelWorkspace === id && <span aria-hidden="true" className="ml-1 text-amber-300">•</span>}</button>)}
     </div>
-    <Card className="my-5 print:hidden"><h2 className="mb-3 text-lg font-semibold text-white">Historiques des dossiers — consultation seulement</h2><p className="text-sm text-slate-300">Ouvrir un historique ne change pas la procédure client sélectionnée ni ses exports.</p>{Array.from(new Set(dossiers.map(d=>d.clientId))).map(clientId=><section key={clientId} aria-label={`Historiques — ${dossiers.find(d=>d.clientId===clientId)!.clientName}`} className="mt-4"><h3 className="font-semibold text-white">{dossiers.find(d=>d.clientId===clientId)!.clientName}</h3><div className="grid gap-2 sm:grid-cols-2">{dossiers.filter(d=>d.clientId===clientId).map(d=><div key={d.id}><button disabled={busy} className={`${buttonClass} text-left`} onClick={()=>openDossier(d.id)}>Ouvrir {d.employee || d.computer || 'dossier historique'} · {d.clientName}{d.archivedAt?' · Archivé':''}</button>{isAdmin&&<button className={buttonClass} disabled={busy} onClick={()=>removeHistory(d)}>Supprimer l’historique #{d.id}</button>}</div>)}</div></section>)}{dossierBefore&&<button className={buttonClass} disabled={busy} onClick={()=>loadMore('dossier')}>Charger plus de dossiers</button>}</Card>
-    {model && <Card className="my-5 print:hidden"><fieldset disabled={busy}><h2 className="mb-4 text-lg font-semibold text-white">{model.clientId !== null || duplicating ? 'Éditeur de procédure client' : 'Éditeur de gabarit global'}</h2>
-      <p className="mb-3 text-sm text-slate-300">{model.clientId !== null ? `Destinataire : ${clients.find(c=>c.id===model.clientId)?.nom ?? `client #${model.clientId}`}. Vérifiez le contenu avant d’enregistrer.` : duplicating ? 'Choisissez explicitement un client destinataire. Aucune copie ne sera enregistrée sans ce choix.' : 'Gabarit global : pour un client, préparez une copie puis vérifiez son destinataire et son contenu.'} {duplicating && 'Brouillon client : le gabarit global reste inchangé.'}</p>
-      {model.clientId === null && !duplicating && <button className={`${buttonClass} mb-3`} disabled={busy || !!pending || pendingInvalid} onClick={()=>prepareClientCopy(model)}>Enregistrer pour ce client</button>}
-      <div className="grid gap-3 sm:grid-cols-2"><label className="text-sm text-slate-300">{model.clientId !== null || duplicating ? 'Nom de la procédure' : 'Nom du gabarit global'}<input aria-label="Nom du modèle" className={inputClass} value={model.name} onChange={e => mutateModel(t => { t.name = e.target.value; })} /></label>
-      {!model.id && <label className="text-sm text-slate-300">Portée<select aria-label="Client du modèle" disabled={!!pending && modelRequestKey===pending.payload.requestKey} className={inputClass} value={model.clientId ?? ''} onChange={e => mutateModel(t => { t.clientId = e.target.value ? Number(e.target.value) : null; })}>{duplicating && <option value="">Choisir un client</option>}{isAdmin && !duplicating && <option value="">Global</option>}{clients.map(c => <option key={c.id} value={c.id}>{c.nom}</option>)}</select></label>}</div>
-      {model.sections.map((section, i) => <div key={i} className="mt-4 rounded-lg border border-white/10 p-3"><div className="flex gap-2"><input aria-label={`Titre de section ${i + 1}`} className={inputClass} placeholder="Titre de section" value={section.title} onChange={e => mutateModel(t => { t.sections[i].title = e.target.value; })} /><button className={buttonClass} onClick={() => mutateModel(t => { t.sections.splice(i, 1); })}>Retirer la section {i + 1}</button></div>
-        {section.steps.map((step, j) => <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]" key={step.id}><input aria-label={`Titre étape ${i + 1}.${j + 1}`} className={inputClass} placeholder="Étape" value={step.title} onChange={e => mutateModel(t => { t.sections[i].steps[j].title = e.target.value; })} /><input aria-label={`Note étape ${i + 1}.${j + 1}`} className={inputClass} placeholder="Note" value={step.note} onChange={e => mutateModel(t => { t.sections[i].steps[j].note = e.target.value; })} /><button className={buttonClass} onClick={() => mutateModel(t => { t.sections[i].steps.splice(j, 1); })}>Retirer l’étape</button></div>)}
-        <button className={`${buttonClass} mt-2`} onClick={() => mutateModel(t => { t.sections[i].steps.push({ id: crypto.randomUUID(), title: '', note: '' }); })}>Ajouter une étape {i + 1}</button></div>)}
-      <div className="mt-4 flex flex-wrap gap-2"><button className={buttonClass} onClick={() => mutateModel(t => { t.sections.push(newSection()); })}>Ajouter une section</button><button className={buttonClass} disabled={busy || (!model.id&&(!!pending||pendingInvalid)) || ((duplicating || !isAdmin) && !model.clientId) || !model.name.trim() || !model.sections.length || model.sections.some(s => !s.title.trim() || !s.steps.length || s.steps.some(step => !step.title.trim()))} onClick={saveModel}>{model.clientId !== null || duplicating ? 'Enregistrer pour ce client' : 'Sauvegarder le gabarit global'}</button></div>
-    </fieldset></Card>}
-    {draft && <Card className="my-5 print:border-0 print:bg-white print:text-black"><fieldset disabled={busy}><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-xl font-bold text-white print:text-black">Dossier d’installation — {draft.clientName}</h2><p className="text-sm text-slate-300 print:text-black">{draft.archivedAt ? 'Archivé · Lecture seule' : 'Historique · Lecture seule'} · {progress?.done} / {progress?.total} étapes applicables terminées</p></div><div className="flex gap-2 print:hidden"><button className={buttonClass} disabled={dirty} onClick={() => window.print()}>Imprimer</button>{isAdmin&&<button className={buttonClass} disabled={busy} onClick={()=>removeHistory(draft)}>Supprimer l’historique ouvert #{draft.id}</button>}</div></div>
+    <div id="workstation-panel-client" role="tabpanel" aria-labelledby="workstation-tab-client" hidden={tab !== 'client'} className="print:hidden">
+      <WorkspaceGuide tab="client" />
+      {!clientDraft && <Card><fieldset disabled={busy} className="min-w-0">
+        <h2 className="mb-3 font-semibold text-white">Choisir une procédure</h2>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="text-sm text-slate-300">Client<select ref={clientPicker} aria-label="Client" className={`${inputClass} mt-1 min-h-11`} value={creation.clientId} onChange={e => chooseClient(e.target.value)}><option value="">Choisir un client</option>{clients.map(c => <option key={c.id} value={c.id}>{c.nom}</option>)}</select></label>
+          <div className="grid min-w-0 items-end gap-2 xl:grid-cols-[minmax(0,1fr)_auto]">
+            <label className="text-sm text-slate-300">Procédure enregistrée<select aria-label="Procédure enregistrée" className={`${inputClass} mt-1 min-h-11`} disabled={!selectedClient || !clientTemplates.length} value={creation.templateId} onChange={e => chooseProcedure(e.target.value)}><option value="">{!selectedClient ? 'Choisir d’abord le client' : 'Choisir une procédure'}</option>{clientTemplates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+            {selectedProcedure && <button type="button" className={actionClass} onClick={() => {
+              if ((modelWorkspace === 'client' && model?.id === selectedProcedure.id) || chooseProcedure(String(selectedProcedure.id))) setReveal('editor');
+            }}>Ouvrir la procédure</button>}
+          </div>
+        </div>
+        {selectedClient && <>
+          {!clientTemplates.length && catalogueLoaded && templateBefore === null && <p className="mt-3 text-sm text-slate-300">Aucune procédure enregistrée pour ce client.</p>}
+          {(!catalogueLoaded || templateBefore !== null) && !catalogueFailed && <p role="status" className="mt-3 text-sm text-slate-300">Recherche des procédures enregistrées…</p>}
+          {catalogueFailed && templateBefore && <button className={`${actionClass} mt-3`} onClick={() => loadMore('template')}>Reprendre la recherche des procédures</button>}
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button className={primaryAction} disabled={!!pending || pendingInvalid} onClick={() => {
+              if (confirmLeave()) openModel({id:0,clientId:selectedClient.id,name:'',version:0,sections:[]}, 'client');
+            }}>Nouvelle procédure client</button>
+            <button className={actionClass} onClick={() => { showTab('templates'); document.getElementById('workstation-tab-templates')?.focus(); }}>Partir d’un gabarit</button>
+          </div>
+        </>}
+      </fieldset></Card>}
+      {modelWorkspace === 'client' && model ? editor : outputs && <div className="mt-4">{outputs}</div>}
+    </div>
+    <div id="workstation-panel-templates" role="tabpanel" aria-labelledby="workstation-tab-templates" hidden={tab !== 'templates'} className="print:hidden">
+      <WorkspaceGuide tab="templates" />
+      <Card><div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-semibold text-white">Gabarits disponibles</h2>
+        {isAdmin && <button className={actionClass} disabled={busy || !!pending || pendingInvalid} onClick={() => {
+          if (confirmLeave()) openModel({id:0,clientId:null,name:'',version:0,sections:[]}, 'templates');
+        }}>Nouveau modèle global</button>}
+      </div>
+        {selectedClient && <p className="mb-3 text-sm text-slate-300">Client proposé pour la copie : <strong className="text-white">{selectedClient.nom}</strong></p>}
+        <ul className="divide-y divide-white/10 border-y border-white/10">{globalTemplates.map(t => <li key={t.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
+          <span className="min-w-0 break-words font-medium text-white">{t.name}</span>
+          <div className="flex flex-wrap gap-2">
+            <button className={primaryAction} aria-label={`Dupliquer pour un client · ${t.name}`} disabled={busy} onClick={() => prepareClientCopy(t)}>Dupliquer pour un client</button>
+            {isAdmin && <button className={actionClass} aria-label={`Ouvrir le gabarit · ${t.name}`} disabled={busy} onClick={() => {
+              if (confirmLeave()) openModel(copy(t), 'templates');
+            }}>Ouvrir le gabarit</button>}
+          </div>
+        </li>)}</ul>
+        {templateBefore && <button className={`${actionClass} mt-3`} disabled={busy} onClick={() => loadMore('template')}>Charger plus de modèles</button>}
+      </Card>
+      {modelWorkspace === 'templates' && editor}
+    </div>
+    <div id="workstation-panel-history" role="tabpanel" aria-labelledby="workstation-tab-history" hidden={tab !== 'history'}>
+      <WorkspaceGuide tab="history" />
+      <Card className="print:hidden"><h2 className="font-semibold text-white">Dossiers d’installation</h2>
+        {!dossiers.length && historyLoaded && <p className="mt-3 text-sm text-slate-300">Aucun historique accessible.</p>}
+        {Array.from(new Set(dossiers.map(d => d.clientId))).map(clientId => {
+          const group = dossiers.filter(d => d.clientId === clientId);
+          return <section key={clientId} aria-label={`Historiques — ${group[0].clientName}`} className="mt-3 border-t border-white/10 pt-3">
+            <h3 className="mb-2 text-sm font-semibold text-slate-300">{group[0].clientName}</h3>
+            <ul className="space-y-2">{group.map(d => <li key={d.id} className="flex flex-wrap gap-2">
+              <button disabled={busy || !!pending} className={`${actionClass} text-left`} onClick={() => openDossier(d.id)}>Ouvrir {d.employee || d.computer || 'dossier historique'} · {d.clientName}{d.archivedAt ? ' · Archivé' : ''}</button>
+              {isAdmin && <button className={actionClass} disabled={busy} onClick={() => removeHistory(d)}>Supprimer l’historique #{d.id}</button>}
+            </li>)}</ul>
+          </section>;
+        })}
+        {dossierBefore && <button className={`${actionClass} mt-3`} disabled={busy} onClick={() => loadMore('dossier')}>Charger plus de dossiers</button>}
+      </Card>
+    {draft && <Card className="mt-4 print:mt-0 print:border-0 print:bg-white print:text-black"><fieldset disabled={busy} className="min-w-0"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 ref={historyHeading} tabIndex={-1} className="scroll-mt-20 text-xl font-bold text-white print:text-black">Dossier d’installation — {draft.clientName}</h2><p className="text-sm text-slate-300 print:text-black">{draft.archivedAt ? 'Archivé · Lecture seule' : 'Historique · Lecture seule'} · {progress?.done} / {progress?.total} étapes applicables terminées</p></div><div className="flex flex-wrap gap-2 print:hidden"><button className={buttonClass} disabled={dirty} onClick={() => window.print()}>Imprimer</button>{isAdmin&&<button className={buttonClass} disabled={busy} onClick={()=>removeHistory(draft)}>Supprimer l’historique ouvert #{draft.id}</button>}</div></div>
       <div className="mt-4 grid gap-3 sm:grid-cols-2">{(['employee', 'computer', 'ticket', 'date'] as const).map(key => <label key={key} className="text-sm text-slate-300 print:text-black">{{employee:'Employé',computer:'Ordinateur',ticket:'Billet',date:'Date'}[key]}<input aria-label={{employee:'Employé',computer:'Ordinateur',ticket:'Billet',date:'Date'}[key]} className={`${inputClass} print:border-black print:bg-white print:text-black`} type={key === 'date' ? 'date' : 'text'} value={draft[key]} disabled readOnly /></label>)}</div>
       {draft.sections.map((section: DossierSection, i) => <section key={i} className="mt-5"><h3 className="mb-2 font-semibold text-white print:text-black">{section.title}</h3>{section.steps.map(step => <div key={step.id} className="workstation-print-area mb-3 rounded-lg border border-white/10 p-3 print:border-black"><div className="font-medium text-white print:text-black">{step.title}</div>{step.note && <p className="text-sm text-slate-400 print:text-black">{step.note}</p>}<div className="mt-2 grid gap-2 sm:grid-cols-[auto_1fr]"><label className="text-xs text-slate-300 print:text-black">État<select aria-label={`État — ${step.title}`} className={`${inputClass} workstation-print-control`} value={step.etat} disabled><option value="todo">À faire</option><option value="fait">Fait</option><option value="na">N/A</option></select><span className="workstation-print-answer hidden">{{todo:'À faire',fait:'Fait',na:'N/A'}[step.etat]}</span></label><label className="text-xs text-slate-300 print:text-black">Commentaire<textarea aria-label={`Commentaire — ${step.title}`} className={`${inputClass} workstation-print-control`} value={step.commentaire} disabled readOnly /><span className="workstation-print-answer hidden">{step.commentaire}</span></label></div></div>)}</section>)}
 
     </fieldset></Card>}
-    <Card className="my-5 print:hidden"><h2 className="text-lg font-semibold text-white">Procédure HTML hors ligne</h2><p className="my-2 text-sm text-slate-300">Téléchargez uniquement la procédure générale enregistrée sélectionnée pour le client, indépendamment de l’historique ouvert. Le fichier autonome est une checklist cochable hors ligne. Utilisez « Imprimer / Enregistrer en PDF » pour conserver les coches sur papier ou en PDF : elles ne sont pas sauvegardées automatiquement. Copie locale, aucune synchronisation ni modification du dossier partagé dans Prime.</p><button className={`${buttonClass} mt-2`} disabled={busy} onClick={downloadHtml}>Télécharger la procédure HTML</button></Card>
-    <Card className="my-5 print:hidden"><h2 className="text-lg font-semibold text-white">Générateur de script d’audit Windows</h2><p className="my-2 text-sm text-amber-300">Le script valide uniquement des éléments du poste Windows. Installation, configuration et autres tâches manuelles restent à vérifier par le technicien. Aucun script n’est exécuté dans le navigateur ou sur le serveur.</p>
-      <p role="status" className="my-2 text-sm text-slate-200">Source : {`procédure enregistrée ${templates.find(t => String(t.id) === creation.templateId)?.name ?? 'à choisir'} du client ${clients.find(c => String(c.id) === creation.clientId)?.nom ?? 'à choisir'}`}.</p>
-      <p className="my-2 text-xs text-amber-300">{scriptConfirmed ? `Paramètres confirmés pour ${clients.find(c=>String(c.id)===creation.clientId)?.nom}.` : "Les paramètres préremplis sont ceux de BZ : confirmez le préfixe, le compte, le clavier, l’imprimante et les applications pour ce client avant de télécharger."} Les étapes non automatisables resteront à vérifier.</p><button className={buttonClass} disabled={busy || !creation.clientId} onClick={()=>setScriptConfirmed(true)}>Confirmer les paramètres pour {clients.find(c=>String(c.id)===creation.clientId)?.nom ?? 'le client à choisir'}</button>
-      <div className="grid gap-3 sm:grid-cols-2">{(['prefix','admin','keyboard','printer','apps'] as const).map(key => <label className="text-sm text-slate-300" key={key}>{{prefix:'Préfixe du client',admin:'Compte administrateur',keyboard:'Clavier attendu',printer:'Motif de l’imprimante (ex. TOSHIBA; vide = à vérifier)',apps:'Applications attendues (une par ligne)'}[key]}{key === 'apps' ? <textarea aria-label="Applications attendues" className={inputClass} value={script[key]} onChange={e => updateScript(key, e.target.value)} /> : <input aria-label={{prefix:'Préfixe du client',admin:'Compte administrateur',keyboard:'Clavier attendu',printer:'Motif de l’imprimante',apps:''}[key]} className={inputClass} value={script[key]} onChange={e => updateScript(key, e.target.value)} />}</label>)}</div>
-      <p className="mt-3 text-sm text-slate-300">La trousse ZIP contient le PS1 et son lanceur CMD. Extrayez les deux fichiers dans le même dossier sans les renommer, puis double-cliquez sur le CMD. Le rapport HTML sera créé à l’exécution; le lanceur garde la fenêtre ouverte pour lire le résultat.</p>
-      <button className={`${buttonClass} mt-3`} disabled={busy} onClick={downloadScript}>Télécharger la trousse d’audit (.zip)</button>
-    </Card>
+    </div>
   </Page>;
 }
