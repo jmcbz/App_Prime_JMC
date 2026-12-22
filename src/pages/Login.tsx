@@ -2,13 +2,13 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ShieldCheck, Loader2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { login, confirmMfaSetup, verifyMfaLogin } from '../services/authService';
+import { login, confirmMfaSetup, verifyMfaLogin, type User } from '../services/authService';
 import LogoTitan from '../components/LogoTitan';
 
 type Etape = 'credentials' | 'mfa_setup' | 'mfa_verify';
 
 export default function Login() {
-  const { setUser } = useAuth();
+  const { beginSignIn, loading } = useAuth();
   const navigate = useNavigate();
 
   const [etape, setEtape] = useState<Etape>('credentials');
@@ -24,12 +24,20 @@ export default function Login() {
 
   const secretFromUrl = otpauthUrl.match(/secret=([A-Z2-7]+)/)?.[1] || '';
 
+  function terminerConnexion(complete: (u: User) => boolean, user: User) {
+    if (complete(user)) navigate('/');
+    else setErreur('La session a été revérifiée pendant la connexion. Réessayez.');
+  }
+
   async function soumettreCredentials(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
+    const complete = beginSignIn();
+    if (!complete) return;
     setErreur(''); setBusy(true);
     const res = await login(email, password);
     setBusy(false);
-    if (res.status === 'authenticated') { setUser(res.user); navigate('/'); return; }
+    if (res.status === 'authenticated') { terminerConnexion(complete, res.user); return; }
     if (res.status === 'mfa_setup_required') {
       setQrDataUrl(res.qrDataUrl); setOtpauthUrl(res.otpauthUrl); setSetupToken(res.setupToken);
       setEtape('mfa_setup'); return;
@@ -40,12 +48,15 @@ export default function Login() {
 
   async function soumettreCode(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
+    const complete = beginSignIn();
+    if (!complete) return;
     setErreur(''); setBusy(true);
     const res = etape === 'mfa_setup'
       ? await confirmMfaSetup(setupToken, code)
       : await verifyMfaLogin(mfaToken, code);
     setBusy(false);
-    if (res.status === 'authenticated') { setUser(res.user); navigate('/'); return; }
+    if (res.status === 'authenticated') { terminerConnexion(complete, res.user); return; }
     setErreur(res.status === 'error' ? res.error : 'Code invalide');
     setCode('');
   }
@@ -75,7 +86,7 @@ export default function Login() {
                 className="w-full rounded-xl border border-white/10 bg-bz-dark px-3 py-2.5 text-sm text-white outline-none focus:border-bz-blue" />
             </div>
             {erreur && <p className="text-sm text-red-400">{erreur}</p>}
-            <button type="submit" disabled={busy}
+            <button type="submit" disabled={busy || loading}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-bz-blue py-2.5 text-sm font-semibold text-white transition-colors hover:bg-bz-blue2 disabled:opacity-60">
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Se connecter
             </button>
@@ -102,7 +113,7 @@ export default function Login() {
             )}
             <CodeInput code={code} setCode={setCode} />
             {erreur && <p className="text-sm text-red-400">{erreur}</p>}
-            <button type="submit" disabled={busy || code.length !== 6}
+            <button type="submit" disabled={busy || loading || code.length !== 6}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-bz-blue py-2.5 text-sm font-semibold text-white transition-colors hover:bg-bz-blue2 disabled:opacity-60">
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Activer et continuer
             </button>
@@ -117,7 +128,7 @@ export default function Login() {
             <p className="text-xs text-slate-400">Saisissez le code à 6 chiffres de votre application d’authentification.</p>
             <CodeInput code={code} setCode={setCode} />
             {erreur && <p className="text-sm text-red-400">{erreur}</p>}
-            <button type="submit" disabled={busy || code.length !== 6}
+            <button type="submit" disabled={busy || loading || code.length !== 6}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-bz-blue py-2.5 text-sm font-semibold text-white transition-colors hover:bg-bz-blue2 disabled:opacity-60">
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Vérifier
             </button>

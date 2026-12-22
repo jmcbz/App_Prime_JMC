@@ -8,6 +8,7 @@ interface AuthState {
   verified: boolean;
   verificationEpoch: number;
   setUser: (u: User | null) => void;
+  beginSignIn: () => ((u: User) => boolean) | null;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
   onVerificationStart: (listener: () => void) => () => void;
@@ -176,8 +177,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally { loggingOut.current = false; }
   };
 
+  const setAuthenticatedUser = (next: User | null) => {
+    logoutBlocked.current = false;
+    try { applyUser(next); } finally { setLoading(false); }
+  };
+
+  const beginSignIn = () => {
+    const epoch = requestEpoch.current;
+    // Keep the form mounted, but do not start a POST while /me or logout owns
+    // the session transition. This also covers events before React re-renders.
+    if (pendingRefreshEpoch.current === epoch || loggingOut.current || identity.current !== null) return null;
+    return (next: User) => {
+      // A POST predating a newer /me, identity change or logout cannot publish
+      // an identity or supersede that request, even if Login is still mounted.
+      if (epoch !== requestEpoch.current) return false;
+      setAuthenticatedUser(next);
+      return true;
+    };
+  };
+
   return (
-    <AuthContext.Provider value={{ user: storageError || logoutBlocked.current ? null : user, loading, verified: !storageError && !logoutBlocked.current && verified, verificationEpoch, setUser: (next) => { logoutBlocked.current = false; try { applyUser(next); } finally { setLoading(false); } }, logout, refresh, onVerificationStart }}>
+    <AuthContext.Provider value={{ user: storageError || logoutBlocked.current ? null : user, loading, verified: !storageError && !logoutBlocked.current && verified, verificationEpoch, setUser: setAuthenticatedUser, beginSignIn, logout, refresh, onVerificationStart }}>
       {storageError ? <div role="alert">{storageError}</div> : logoutError ? (
         <div role="alert" className="min-h-screen p-8 text-white">
           <p>{logoutError}</p>

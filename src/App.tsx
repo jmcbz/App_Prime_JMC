@@ -49,8 +49,11 @@ function ProtectedShell({ children }: { children: ReactNode }) {
 
 export default function App() {
   const { user, loading, verified, refresh } = useAuth();
+  const [initialCheckFinished, setInitialCheckFinished] = useState(false);
+  // Later anonymous checks must not replace Login's inputs or MFA challenge.
+  if (!loading && !initialCheckFinished) setInitialCheckFinished(true);
 
-  if (loading && !user) {
+  if (!initialCheckFinished && loading && !user) {
     return (
       <div className="flex min-h-screen items-center justify-center titan-grid">
         <Loader2 className="h-6 w-6 animate-spin text-titan-cyan" />
