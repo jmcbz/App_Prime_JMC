@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {useBlocker} from 'react-router-dom';
+import PageGuide from './PageGuide';
+import { pageGuides } from './pageGuides';
 import { LEVELS, loadSkills, skillsRequest, SkillsApiError, type Competence, type Evaluation, type SkillsMatrix } from '../services/skillsService';
 import { useAuth } from '../context/AuthContext';
 
@@ -95,9 +97,11 @@ export default function SkillsMatrixPanel(){
   {error&&<p role="alert" className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-red-300">{error}</p>}
   {notice&&<p role="status" className="text-emerald-300">{notice}</p>}
   {!data&&!error&&<p role="status">Chargement de la matrice…</p>}
-  {data&&<><nav aria-label="Vues polyvalence" className="flex flex-wrap gap-2">
+  {data&&<nav aria-label="Vues polyvalence" className="flex flex-wrap gap-2">
    {([['matrix','Matrice'],['summary',admin?'Synthèse équipe':'Ma synthèse'],...(admin?[['match','Aide à l’attribution'],['manage','Gérer les compétences']]:[])] as [typeof view,string][]).map(([key,label])=><button key={key} className={button} aria-pressed={view===key} disabled={busy||!!edit} onClick={()=>{setView(key);setNotice('');}}>{label}</button>)}
-  </nav>
+  </nav>}
+  <PageGuide key={view} {...(view === 'matrix' ? pageGuides.skillsMatrix : view === 'summary' ? (admin ? pageGuides.skillsTeam : pageGuides.skillsSelf) : view === 'match' ? pageGuides.skillsMatch : pageGuides.skillsManage)} />
+  {data&&<>
   {view==='matrix'&&<><div className="flex flex-wrap gap-3">
    <label className="grid gap-1 text-sm">Prime<select aria-label="Filtre Prime" className={input} value={prime} onChange={e=>setPrime(e.target.value)}><option value="">Tous les profils accessibles</option>{data.primes.map(p=><option key={p.id} value={p.id}>{p.nom}</option>)}</select></label>
    <label className="grid gap-1 text-sm">Compétence<select aria-label="Filtre compétence" className={input} value={skill} onChange={e=>setSkill(e.target.value)}><option value="">Toutes les compétences</option>{data.competences.filter(s=>archives||!s.archived).map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></label>

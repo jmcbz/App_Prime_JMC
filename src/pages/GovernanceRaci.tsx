@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import PageGuide from '../components/PageGuide';
+import { pageGuides } from '../components/pageGuides';
 import { useBlocker } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { RACI_ROLES, RACI_VALUES, RaciRequestError, requestRaci } from '../services/governanceRaciService';
@@ -155,6 +157,7 @@ function GovernanceEditor({ isAdmin }: { isAdmin: boolean }) {
         {canEdit && !draft && <button type="button" className={primary} onClick={() => { setNotice(''); setDraft(matrix.rows); }}>Modifier la matrice</button>}
       </div>}
     </header>
+    <PageGuide {...pageGuides.raci} />
     <div className="rounded-xl border border-slate-700 bg-slate-900/95 px-4 py-3 text-sm text-slate-200">
       <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">Légende des responsabilités</h2>
       <ul id="raci-legend" className="mt-2.5 flex flex-wrap gap-x-5 gap-y-2.5">

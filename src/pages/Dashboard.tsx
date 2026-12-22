@@ -1,4 +1,6 @@
 import {useState} from 'react';
+import PageGuide from '../components/PageGuide';
+import { pageGuides } from '../components/pageGuides';
 import {Link} from 'react-router-dom';
 import {Building2,ListChecks,AlertTriangle,CalendarDays,ArrowUpRight} from 'lucide-react';
 import {Page,PageHeader} from '../layout/Page';
@@ -11,6 +13,7 @@ export default function Dashboard(){
  const {user}=useAuth();const admin=user?.role==='admin';const {value,error,loading,reload}=useControlData(fetchTower);const [all,setAll]=useState(false);
  const overdue=value?.tasks.filter(t=>t.due<value.period.today).length;
  return <Page><PageHeader titre="Tour de contrôle" sousTitre={admin?'Équipe Prime · priorités, capacité et dossiers clients.':'Mon portefeuille · les bonnes actions, au bon moment.'}/>
+ <PageGuide {...pageGuides.dashboard} />
  {loading?<div role="status" className="py-10 text-sm text-slate-400">Chargement de la synthèse…</div>:error?<Card><div role="alert" className="text-sm text-red-300">{error}. Les compteurs ne sont pas disponibles. <button onClick={reload} className="underline">Réessayer</button></div></Card>:value&&<>
   {!admin&&!value.primes.length&&<p className="mb-4 rounded-xl border border-bz-amber/30 p-4 text-sm text-bz-amber">Aucun Prime associé à votre compte. Communiquez avec un administrateur.</p>}
   <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-titan-cyan/20 bg-titan-cyan/5 px-4 py-3"><div className="flex items-center gap-2 text-sm text-titan-cyan"><CalendarDays className="h-4 w-4"/>Du {value.period.start} au {value.period.last}</div><span className="text-xs text-slate-400">Mois civil en cours · America/Toronto</span></div>

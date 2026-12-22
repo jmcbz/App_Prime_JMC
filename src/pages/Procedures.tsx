@@ -4,6 +4,8 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { ChevronDown, Clock, Wrench } from 'lucide-react';
 import { Page, PageHeader } from '../layout/Page';
+import PageGuide from '../components/PageGuide';
+import { pageGuides } from '../components/pageGuides';
 import { Card } from '../components/ui';
 import { PROCEDURES, type CategorieProcedure } from '../data/mock';
 
@@ -32,6 +34,7 @@ export default function Procedures() {
         action={<Wrench className="h-6 w-6 text-titan-cyan" />}
       />
 
+      <PageGuide {...pageGuides.toolkit} />
       <Card className="mb-5">
         <h2 className="font-semibold text-white">Installation de postes TI</h2>
         <p className="mt-1 text-sm text-slate-400">Modèles partagés, dossiers d’installation et script d’audit Windows.</p>

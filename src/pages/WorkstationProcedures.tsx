@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import DossierDeepLink from '../components/DossierDeepLink';
 import {recordToolOpen} from '../services/controlTowerService';
 import { Page, PageHeader } from '../layout/Page';
+import PageGuide from '../components/PageGuide';
 import { Card } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { generateWorkstationAuditScript, DEFAULT_WORKSTATION_AUDIT_OPTIONS } from '../services/workstationAuditScript';
@@ -30,7 +31,7 @@ const actionClass = `${buttonClass} min-h-11 font-medium hover:enabled:bg-white/
 const primaryAction = `${actionClass} border-cyan-400/50 bg-cyan-400/15 hover:enabled:bg-cyan-400/25`;
 const workspaceTabs = [
   { id: 'client', label: 'Procédures client', purpose: 'Tenir à jour les étapes de travail propres à chaque client.',
-    how: 'Choisissez un client, puis ouvrez ou créez une procédure. Enregistrez-la pour télécharger la checklist HTML ou la trousse d’audit Windows.' },
+    how: 'Choisissez un client, puis ouvrez ou créez une procédure. Une fois enregistrée, vous pouvez télécharger la checklist HTML ou la trousse d’audit Windows (ZIP). Les étapes non vérifiables par le script restent à vérifier manuellement.' },
   { id: 'templates', label: 'Gabarits globaux', purpose: 'Réutiliser des étapes communes sans repartir de zéro.',
     how: 'Dupliquez un gabarit, vérifiez le client destinataire et adaptez la copie avant de l’enregistrer. Le gabarit d’origine ne change pas.' },
   { id: 'history', label: 'Historiques', purpose: 'Retrouver ce qui a été fait sur un poste lors d’une ancienne installation.',
@@ -40,10 +41,7 @@ type WorkspaceTab = typeof workspaceTabs[number]['id'];
 
 function WorkspaceGuide({ tab }: { tab: WorkspaceTab }) {
   const guide = workspaceTabs.find(item => item.id === tab)!;
-  return <dl className="print:hidden mb-4 grid gap-x-6 gap-y-2 rounded-lg border border-white/10 bg-white/[0.03] px-4 py-3 text-sm sm:grid-cols-[1fr_2fr]">
-    <div><dt className="font-semibold text-white">À quoi ça sert</dt><dd className="text-slate-300">{guide.purpose}</dd></div>
-    <div><dt className="font-semibold text-white">Comment ça marche</dt><dd className="text-slate-300">{guide.how}</dd></div>
-  </dl>;
+  return <PageGuide purpose={guide.purpose} how={guide.how} />;
 }
 type Intent = {kind:'dossier';payload:Parameters<typeof createDossier>[0]} | {kind:'template';payload:Parameters<typeof createTemplate>[0]};
 const pendingKey=(id:number)=>`workstation-procedures:pending-create:${id}`;

@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { Loader2, Plus, Pencil } from 'lucide-react';
 import { Page, PageHeader } from '../layout/Page';
+import PageGuide from '../components/PageGuide';
+import { pageGuides } from '../components/pageGuides';
 import { Card } from '../components/ui';
 import EntityFormModal, { type ChampDef } from '../components/EntityFormModal';
 import { useMetier } from '../hooks/useMetier';
@@ -79,6 +81,7 @@ export default function Clients() {
           </button>
         )}
       />
+      <PageGuide {...(isAdmin ? pageGuides.clients : pageGuides.ownClients)} />
       {loading && (
         <div className="flex items-center gap-2 px-1 py-8 text-sm text-slate-400">
           <Loader2 className="h-4 w-4 animate-spin" /> Chargement…

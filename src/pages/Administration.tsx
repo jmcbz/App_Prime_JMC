@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { UserPlus, RotateCcw, ShieldCheck, ShieldAlert, Loader2, Power } from 'lucide-react';
 import { Page, PageHeader } from '../layout/Page';
+import PageGuide from '../components/PageGuide';
+import { pageGuides } from '../components/pageGuides';
 import { Card } from '../components/ui';
 import { listUsers, createUser, updateUser, resetMfa, linkExistingPrime, type AdminUser } from '../services/adminService';
 import { fetchPrimesEtClients, type ClientPrime, type Prime } from '../services/dataService';
@@ -83,6 +85,7 @@ export default function Administration() {
   return (
     <Page>
       <PageHeader titre="Administration" sousTitre="Gestion des accès et des usagers — rôles, activation et double authentification." />
+      <PageGuide {...pageGuides.administration} />
 
       {erreur && <div className="mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">{erreur}</div>}
       {ok && <div className="mb-4 rounded-xl border border-bz-emerald/30 bg-bz-emerald/10 px-4 py-2.5 text-sm text-bz-emerald">{ok}</div>}

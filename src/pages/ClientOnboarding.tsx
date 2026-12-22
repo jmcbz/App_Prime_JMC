@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useBlocker } from 'react-router-dom';
 import DossierDeepLink from '../components/DossierDeepLink';
+import PageGuide from '../components/PageGuide';
+import { pageGuides } from '../components/pageGuides';
 import ClientVaultPanel from '../components/ClientVaultPanel';
 import {recordToolOpen} from '../services/controlTowerService';
 import { Page, PageHeader } from '../layout/Page';
@@ -330,6 +332,7 @@ function ClientOnboardingForUser({userId}: {userId: number}) {
     <div className="mb-4 flex flex-wrap gap-2">
       {(['registre','fonctionnement'] as const).map(t => <button key={t} disabled={vaultGuard.busy} onClick={() => { if (t !== tab) invalidateReconciliation(); setTab(t); }} className={`rounded-lg px-4 py-2 text-sm ${tab===t?'bg-bz-blue text-white':'bg-white/10 text-slate-300'}`}>{t==='registre'?'Registre':'Fonctionnement'}</button>)}
     </div>
+    <PageGuide key={tab} {...(tab === 'registre' ? pageGuides.onboardingRegister : pageGuides.onboardingInstructions)} />
     {tab==='fonctionnement' ? <div className="grid gap-4 md:grid-cols-3">{[['1. Cadrer le client','Choisir un client et un technicien, puis documenter le contexte.'],['2. Avancer la checklist','Choisir une section et renseigner ses questions sur une même page. Noter preuves, actions et échéances.'],['3. Conserver la trace','Sauvegarder, exporter en Excel ou PDF, archiver et consulter l’historique.']].map(([title,text]) => <Card key={title}><h2 className="font-bold text-white">{title}</h2><p className="mt-2 text-sm text-slate-300">{text}</p></Card>)}</div> : <div className="grid gap-4 xl:grid-cols-[300px_minmax(0,1fr)]">
       <Card className="self-start">
         <div className="mb-3 flex gap-2">{(['active','archives'] as const).map(m => <button key={m} disabled={busy || (uncertainCreate && m !== mode)} onClick={() => { if(busyRef.current || detailPendingRef.current || uncertainCreate || !confirmDiscard()) return; if (m !== mode) invalidateReconciliation(); reset(); setMode(m); }} className={`rounded-lg px-3 py-2 text-sm ${mode===m?'bg-bz-blue text-white':'bg-white/10 text-slate-300'}`}>{m==='active'?'Actives':'Archives'}</button>)}</div>

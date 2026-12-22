@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import PageGuide from '../components/PageGuide';
+import { pageGuides } from '../components/pageGuides';
 import { Loader2, Plus } from 'lucide-react';
 import { Page, PageHeader } from '../layout/Page';
 import { Card, SuiviBadge } from '../components/ui';
@@ -310,6 +312,7 @@ export default function Suivis() {
     {drafts.busy && <p role="status" className="mb-3 text-sm text-titan-cyan">Enregistrement ou actualisation en cours · navigation temporairement verrouillée</p>}
     {drafts.dirty && <p role="status" className="mb-3 text-sm text-amber-200">Modifications non enregistrées · sauvegardez chaque rubrique avant de quitter la fiche</p>}
     <PageHeader titre="Suivis" sousTitre="Tableaux de suivi par client et anciens suivis conservés avec compléments datés." />
+    <PageGuide {...pageGuides.suivis} />
     {isAdmin && <label className="mb-4 flex items-center gap-2 text-sm text-slate-300">
       Filtrer par Prime
       <select aria-label="Filtrer par Prime" value={filtrePrime} onChange={e => { if(!drafts.canLeave())return; setFiltrePrime(e.target.value); setShowArchives(false); }} className="rounded-xl border border-white/10 bg-bz-dark2 px-3 py-2 text-white">
