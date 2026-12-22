@@ -5,36 +5,62 @@ import { useAuth } from '../context/AuthContext';
 import { RACI_ROLES, RACI_VALUES, RaciRequestError, requestRaci } from '../services/governanceRaciService';
 import type { RaciMatrix, RaciRow, RaciValue } from '../services/governanceRaciService';
 
-const primary = 'rounded-lg bg-titan-cyan px-4 py-2 text-sm font-bold text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white disabled:opacity-50';
-const secondary = 'rounded-lg border border-white/20 px-3 py-2 text-sm font-medium text-white hover:bg-white/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-titan-cyan disabled:opacity-50';
-const field = 'mt-1 w-full min-w-0 rounded-lg border border-white/20 bg-slate-950 px-2 py-2 text-base text-white';
+const primary = 'min-h-11 rounded-lg bg-titan-cyan px-4 py-2 text-sm font-bold text-slate-950 enabled:hover:bg-cyan-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:opacity-50';
+const secondary = 'min-h-11 rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-sm font-medium text-slate-100 enabled:hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-titan-cyan disabled:opacity-50';
+const field = 'mt-1.5 block min-h-11 w-full min-w-0 rounded-lg border border-slate-500 bg-slate-950 px-3 py-2 text-base text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-titan-cyan';
 const abandon = 'Abandonner les modifications non enregistrées de la matrice RACI?';
+
+// A business label in this matrix, not an application role or a transport key.
+const roleLabel = (key: keyof RaciRow['assignments'], label: string) => key === 'admin' ? 'Direction TI' : label;
+const badgeTone = {
+  R: 'border-cyan-700/60 bg-cyan-950 text-cyan-200',
+  A: 'border-amber-700/60 bg-amber-950 text-amber-200',
+  C: 'border-violet-700/60 bg-violet-950 text-violet-200',
+  I: 'border-sky-700/60 bg-sky-950 text-sky-200',
+};
+
+function AssignmentBadge({ value }: { value: RaciValue }) {
+  return <span aria-hidden="true" className={`inline-grid h-7 w-7 shrink-0 place-items-center rounded-md border text-xs font-bold ${value ? badgeTone[value] : 'border-transparent text-slate-400'}`}>{value ?? '—'}</span>;
+}
 
 function ReadMatrix({ rows }: { rows: RaciRow[] }) {
   if (!rows.length) return <p className="rounded-xl border border-white/10 p-4 text-slate-300">Aucune tâche dans la matrice.</p>;
-  return <>
-    <div className="hidden overflow-x-auto rounded-xl border border-white/10 bg-slate-950/60 lg:block">
-      <table className="w-full border-collapse text-sm">
-        <caption className="sr-only">Attribution des responsabilités par tâche</caption>
-        <thead className="bg-white/5 text-slate-300"><tr>
-          <th scope="col" className="p-3 text-left">Catégorie</th><th scope="col" className="p-3 text-left">Tâche</th>
-          {RACI_ROLES.map(([key, label]) => <th scope="col" key={key} className="p-3 text-center">{label}</th>)}
+  // Group adjacent categories only: a repeated category must not reorder saved rows.
+  const groups: RaciRow[][] = [];
+  for (const row of rows) {
+    const last = groups[groups.length - 1];
+    if (last?.[0].category === row.category) last.push(row);
+    else groups.push([row]);
+  }
+  return <div className="rounded-xl border border-slate-700 bg-slate-950/80">
+    <p className="border-b border-slate-700 px-4 py-2 text-xs text-slate-300 min-[960px]:hidden">Faites défiler le tableau pour voir tous les rôles. <span aria-hidden="true">↔</span></p>
+    <div role="region" aria-labelledby="raci-caption" tabIndex={0} className="overflow-x-auto overscroll-x-contain rounded-b-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-titan-cyan min-[960px]:rounded-t-xl">
+      <table className="w-full min-w-[41rem] table-fixed border-collapse text-sm">
+        <caption id="raci-caption" className="sr-only">Attribution des responsabilités par tâche</caption>
+        <colgroup><col className="w-1/4 sm:w-[34%]" />{RACI_ROLES.map(([key]) => <col key={key} />)}</colgroup>
+        <thead className="bg-slate-800 text-slate-100"><tr>
+          <th scope="col" className="px-4 py-3.5 text-left font-semibold sm:px-5">Tâche</th>
+          {RACI_ROLES.map(([key, label]) => <th scope="col" key={key} className="border-l border-slate-700 px-1.5 py-3.5 text-center font-semibold">{roleLabel(key, label)}</th>)}
         </tr></thead>
-        <tbody>{rows.map(row => <tr key={row.id} className="border-t border-white/10">
-          <td className="break-words p-3 text-slate-300">{row.category}</td>
-          <th scope="row" className="break-words p-3 text-left font-medium">{row.task}</th>
-          {RACI_ROLES.map(([key]) => <td key={key} className="p-3 text-center font-bold text-titan-cyan">{row.assignments[key] ?? '—'}</td>)}
-        </tr>)}</tbody>
+        {groups.map(group => <tbody key={group[0].id}>
+          <tr><th scope="rowgroup" colSpan={1 + RACI_ROLES.length} className="break-words border-y border-slate-700 bg-slate-900 px-4 py-2 text-left text-xs font-semibold uppercase tracking-wider text-cyan-200 sm:px-5">
+            <span className="block max-w-[18rem]">{group[0].category}</span>
+          </th></tr>
+          {group.map(row => <tr key={row.id} className="border-t border-slate-800/90 even:bg-slate-900/30 hover:bg-slate-800/60">
+            <th scope="row" className="break-words px-4 py-3 text-left font-medium leading-snug text-slate-100 sm:px-5">{row.task}</th>
+            {RACI_ROLES.map(([key]) => {
+              const value = row.assignments[key];
+              const meaning = RACI_VALUES.find(([code]) => code === value)?.[1];
+              const description = value ? `${value} — ${meaning}` : 'Non attribué';
+              return <td key={key} aria-label={description} title={description} className="border-l border-slate-800/90 px-1 py-2 text-center">
+                <AssignmentBadge value={value} />
+              </td>;
+            })}
+          </tr>)}
+        </tbody>)}
       </table>
     </div>
-    <ul className="grid gap-3 lg:hidden">{rows.map(row => <li key={row.id} className="min-w-0 rounded-xl border border-white/10 bg-slate-950/60 p-3">
-      <p className="break-words text-xs font-semibold text-titan-cyan">{row.category}</p>
-      <h2 className="mt-1 break-words font-semibold">{row.task}</h2>
-      <dl className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">{RACI_ROLES.map(([key, label]) => <div key={key} className="rounded-lg bg-white/5 px-2 py-1">
-        <dt className="text-xs text-slate-300">{label}</dt><dd className="font-bold text-titan-cyan">{row.assignments[key] ?? '—'}</dd>
-      </div>)}</dl>
-    </li>)}</ul>
-  </>;
+  </div>;
 }
 
 function GovernanceEditor({ isAdmin }: { isAdmin: boolean }) {
@@ -117,21 +143,25 @@ function GovernanceEditor({ isAdmin }: { isAdmin: boolean }) {
   }
 
   const canEdit = isAdmin && matrix?.canEdit;
-  return <section className="min-w-0 space-y-4 px-3 py-5 text-white sm:px-6">
-    <header className="flex flex-wrap items-start justify-between gap-3">
-      <div><p className="text-sm font-semibold text-titan-cyan">Gouvernance</p>
-        <h1 className="text-2xl font-bold sm:text-3xl">Matrice RACI</h1>
-        <p className="mt-1 text-sm text-slate-300">Référentiel commun à tous les Primes, indépendant des dossiers et des suivis clients.</p>
+  return <section className="min-w-0 space-y-4 px-4 py-5 text-white sm:px-6 sm:py-7">
+    <header className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4 border-b border-slate-700/80 pb-4 sm:pb-5">
+      <div><p className="text-xs font-semibold uppercase tracking-widest text-titan-cyan">Gouvernance</p>
+        <h1 className="mt-1.5 text-3xl font-bold tracking-tight sm:text-4xl">Matrice RACI</h1>
+        <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-300">Référentiel commun à tous les Primes, indépendant des dossiers et des suivis clients.</p>
       </div>
       {matrix && <div className="flex flex-wrap items-center gap-3">
-        <span className="text-sm text-slate-300">Révision {matrix.revision}</span>
+        <span className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium tabular-nums text-slate-300">Révision {matrix.revision}</span>
         {!canEdit && <span className="rounded-lg border border-white/20 px-3 py-2 text-sm">Lecture seule</span>}
         {canEdit && !draft && <button type="button" className={primary} onClick={() => { setNotice(''); setDraft(matrix.rows); }}>Modifier la matrice</button>}
       </div>}
     </header>
-    <div className="rounded-xl border border-white/10 bg-white/5 p-3 text-sm text-slate-200">
-      <ul id="raci-legend" className="flex flex-wrap gap-x-5 gap-y-1">{RACI_VALUES.map(([code, label]) => <li key={code}><strong className="text-titan-cyan">{code}</strong> {label}</li>)}<li>— Non attribué</li></ul>
-      <p className="mt-2 text-slate-300">Les colonnes de la matrice ne donnent aucun accès à App Prime.</p>
+    <div className="rounded-xl border border-slate-700 bg-slate-900/95 px-4 py-3 text-sm text-slate-200">
+      <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">Légende des responsabilités</h2>
+      <ul id="raci-legend" className="mt-2.5 flex flex-wrap gap-x-5 gap-y-2.5">
+        {RACI_VALUES.map(([code, label]) => <li key={code} className="inline-flex items-center gap-2"><AssignmentBadge value={code} /><span className="sr-only">{code} — </span><span>{label}</span></li>)}
+        <li className="inline-flex items-center gap-2"><AssignmentBadge value={null} /><span>Non attribué</span></li>
+      </ul>
+      <p className="mt-2.5 border-t border-slate-700/80 pt-2.5 text-xs leading-relaxed text-slate-300">Les colonnes de la matrice ne donnent aucun accès à App Prime.</p>
     </div>
     {loading && <p role="status">Chargement de la matrice…</p>}
     {error && <p role="alert" className="rounded-lg border border-red-400/40 bg-red-950/80 p-3 text-red-100">{error}</p>}
@@ -151,16 +181,16 @@ function GovernanceEditor({ isAdmin }: { isAdmin: boolean }) {
       </div>
       <p className="text-sm text-slate-300">{draft.length} / 150 tâches · Les changements s’appliquent à tous les Primes après enregistrement.</p>
       {!draft.length && <p className="text-sm text-slate-300">Aucune tâche dans le brouillon.</p>}
-      {draft.map((row, index) => <fieldset key={row.id} disabled={saving} className="min-w-0 rounded-xl border border-white/20 bg-slate-950/60 p-3 disabled:opacity-75">
-        <legend className="px-1 text-sm font-semibold text-titan-cyan">Tâche {index + 1}</legend>
+      {draft.map((row, index) => <fieldset key={row.id} disabled={saving} className="min-w-0 rounded-xl border border-slate-700 bg-slate-900/95 p-4 disabled:opacity-75">
+        <legend className="px-2 text-xs font-semibold uppercase tracking-wider text-cyan-200">Tâche {index + 1}</legend>
         <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] sm:items-end">
           <label className="text-sm">Catégorie<input required maxLength={80} className={field} value={row.category} onChange={event => { const category = event.target.value; changeRow(row.id, current => ({ ...current, category })); }} /></label>
           <label className="text-sm">Tâche<input required maxLength={240} className={field} value={row.task} onChange={event => { const task = event.target.value; changeRow(row.id, current => ({ ...current, task })); }} /></label>
           <button type="button" className={secondary} onClick={() => setDraft(rows => rows?.filter(item => item.id !== row.id) ?? null)}>Retirer la tâche</button>
         </div>
-        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
+        <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-700 pt-3 sm:grid-cols-3 xl:grid-cols-5">
           {RACI_ROLES.map(([key, label]) => <div key={key} className="min-w-0 text-sm">
-            <label htmlFor={`raci-${row.id}-${key}`}>{label}</label>
+            <label htmlFor={`raci-${row.id}-${key}`}>{roleLabel(key, label)}</label>
             <select id={`raci-${row.id}-${key}`} aria-describedby="raci-legend" className={field} value={row.assignments[key] ?? ''} onChange={event => {
               const value = (event.target.value || null) as RaciValue;
               changeRow(row.id, current => ({ ...current, assignments: { ...current.assignments, [key]: value } }));
